@@ -10,12 +10,13 @@ import (
 
 func TestRealisticQueueFillsAndLatency(t *testing.T) {
 	tempDir := t.TempDir()
-	cfg := DefaultDryRunConfig(tempDir)
-	cfg.OrderLatency = 20 * time.Millisecond // 20ms test latency
+	cfg := testDryRunConfig(tempDir)
+	cfg.BuyThreshold, cfg.SellThreshold = 0.40, 0.60 // quoting-mechanics test: permissive entry gate (default 0.65/0.35 rejects neutral-conviction opens)
+	cfg.OrderLatency = 20 * time.Millisecond         // 20ms test latency
 	cfg.EntryOffsetBps = 2.0
 
 	ring := engine.NewSPSCRing(1024)
-	stream := NewMarketStreamIngestor(DefaultStreamConfig(), ring)
+	stream := NewMarketStreamIngestor(testStreamConfig(), ring)
 
 	dryRun, err := NewDryRunEngine(cfg, ring, stream)
 	if err != nil {
@@ -103,10 +104,10 @@ func TestRealisticQueueFillsAndLatency(t *testing.T) {
 
 func TestFallbackIsolationNeverDrivesPnL(t *testing.T) {
 	tempDir := t.TempDir()
-	cfg := DefaultDryRunConfig(tempDir)
+	cfg := testDryRunConfig(tempDir)
 
 	ring := engine.NewSPSCRing(1024)
-	streamCfg := DefaultStreamConfig()
+	streamCfg := testStreamConfig()
 	streamCfg.EnableFallback = true
 	stream := NewMarketStreamIngestor(streamCfg, ring)
 

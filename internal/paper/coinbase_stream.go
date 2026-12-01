@@ -7,11 +7,13 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"net"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -91,28 +93,88 @@ type CoinbaseSignalState struct {
 // CoinbaseSignalOracle maintains institutional USD price discovery signals from Coinbase
 // and provides lead-lag skews to GLFT market making models on Binance/Bybit.
 type CoinbaseSignalOracle struct {
-	mu        sync.RWMutex
-	signals   map[string]*CoinbaseSymbolSignal
-	connected atomic.Bool
-	lastNs    atomic.Int64
+	mu         sync.RWMutex
+	signals    map[string]*CoinbaseSymbolSignal
+	baseToKeys map[string][]string
+	symToBase  map[string]string
+	connected  atomic.Bool
+	lastNs     atomic.Int64
 }
 
 // NewCoinbaseSignalOracle creates a new oracle instance for the given symbols.
 func NewCoinbaseSignalOracle(symbols []string) *CoinbaseSignalOracle {
 	sigs := make(map[string]*CoinbaseSymbolSignal, len(symbols))
+	baseToKeys := make(map[string][]string, len(symbols))
+	symToBase := make(map[string]string, len(symbols)*2)
 	for _, sym := range symbols {
 		norm := NormalizeToUniverseSymbol(sym)
-		sigs[norm] = &CoinbaseSymbolSignal{
-			Symbol: norm,
+		if _, exists := sigs[norm]; !exists {
+			sigs[norm] = &CoinbaseSymbolSignal{
+				Symbol: norm,
+			}
 		}
 	}
-	return &CoinbaseSignalOracle{
-		signals: sigs,
+	o := &CoinbaseSignalOracle{
+		signals:    sigs,
+		baseToKeys: baseToKeys,
+		symToBase:  symToBase,
 	}
+	for k := range sigs {
+		o.ensureSymbolIndexedLocked(k)
+	}
+	return o
+}
+
+func (o *CoinbaseSignalOracle) ensureSymbolIndexedLocked(sym string) string {
+	if base, ok := o.symToBase[sym]; ok {
+		return base
+	}
+	base := extractBaseCurrency(sym)
+	o.symToBase[sym] = base
+	o.appendKeyIfMissingLocked(base, sym)
+	if base != "" && base != sym {
+		if _, exists := o.signals[base]; !exists {
+			o.signals[base] = &CoinbaseSymbolSignal{Symbol: base}
+		}
+		o.symToBase[base] = base
+		o.appendKeyIfMissingLocked(base, base)
+	}
+	for registeredSym := range o.signals {
+		regBase, ok := o.symToBase[registeredSym]
+		if !ok {
+			regBase = extractBaseCurrency(registeredSym)
+			o.symToBase[registeredSym] = regBase
+		}
+		if regBase == base {
+			o.appendKeyIfMissingLocked(base, registeredSym)
+		}
+	}
+	return base
+}
+
+func (o *CoinbaseSignalOracle) appendKeyIfMissingLocked(base, key string) {
+	if base == "" || key == "" {
+		return
+	}
+	keys := o.baseToKeys[base]
+	for _, existing := range keys {
+		if existing == key {
+			return
+		}
+	}
+	o.baseToKeys[base] = append(keys, key)
 }
 
 // extractBaseCurrency extracts the underlying asset symbol (e.g. BTC from BTC-USD, BTCUSDC, BTCUSDT).
 func extractBaseCurrency(s string) string {
+	switch s {
+	case "BTC", "BTCUSD", "BTCUSDT", "BTCUSDC", "BTC-USD", "BTC-USDT", "BTC-USDC":
+		return "BTC"
+	case "ETH", "ETHUSD", "ETHUSDT", "ETHUSDC", "ETH-USD", "ETH-USDT", "ETH-USDC":
+		return "ETH"
+	case "SOL", "SOLUSD", "SOLUSDT", "SOLUSDC", "SOL-USD", "SOL-USDT", "SOL-USDC":
+		return "SOL"
+	}
 	u := strings.ToUpper(s)
 	u = strings.ReplaceAll(u, "-", "")
 	u = strings.ReplaceAll(u, "_", "")
@@ -142,22 +204,12 @@ func (o *CoinbaseSignalOracle) UpdateTick(normSymbol string, price, bestBid, bes
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
-	base := extractBaseCurrency(normSymbol)
-	keySet := make(map[string]struct{}, 4)
-	keySet[normSymbol] = struct{}{}
-	if base != normSymbol && base != "" {
-		keySet[base] = struct{}{}
-	}
-	// Also update any registered universe symbol that shares this base asset
-	for registeredSym := range o.signals {
-		if extractBaseCurrency(registeredSym) == base {
-			keySet[registeredSym] = struct{}{}
-		}
-	}
+	base := o.ensureSymbolIndexedLocked(normSymbol)
+	keys := o.baseToKeys[base]
 
-	for k := range keySet {
-		sig, ok := o.signals[k]
-		if !ok {
+	for _, k := range keys {
+		sig := o.signals[k]
+		if sig == nil {
 			sig = &CoinbaseSymbolSignal{Symbol: k}
 			o.signals[k] = sig
 		}
@@ -166,7 +218,7 @@ func (o *CoinbaseSignalOracle) UpdateTick(normSymbol string, price, bestBid, bes
 		sig.BestBid = bestBid
 		sig.BestAsk = bestAsk
 		if bestBid > 0 && bestAsk > 0 {
-			sig.MidPrice = (bestBid + bestAsk) / 2.0
+			sig.MidPrice = (bestBid + bestAsk) * 0.5
 		} else if price > 0 {
 			sig.MidPrice = price
 		}
@@ -222,10 +274,12 @@ func (o *CoinbaseSignalOracle) EvaluateAgainstBinance(normSymbol string, binance
 
 	sig, ok := o.signals[normSymbol]
 	if !ok || sig.MidPrice <= 0 || math.IsNaN(sig.MidPrice) || math.IsInf(sig.MidPrice, 0) {
-		// Multi-quote fallback: try base currency or equivalent quote pair
-		base := extractBaseCurrency(normSymbol)
-		for _, cand := range []string{base, base + "USD", base + "USDT", base + "USDC"} {
-			if s, found := o.signals[cand]; found && s.MidPrice > 0 && !math.IsNaN(s.MidPrice) && !math.IsInf(s.MidPrice, 0) {
+		base, bok := o.symToBase[normSymbol]
+		if !bok {
+			base = extractBaseCurrency(normSymbol)
+		}
+		for _, k := range o.baseToKeys[base] {
+			if s := o.signals[k]; s != nil && s.MidPrice > 0 && !math.IsNaN(s.MidPrice) && !math.IsInf(s.MidPrice, 0) {
 				sig = s
 				break
 			}
@@ -279,7 +333,7 @@ func (o *CoinbaseSignalOracle) EvaluateAgainstBinance(normSymbol string, binance
 	sig.LeadLagSkewBps = rawSkew
 
 	// Detect toxic adverse flow from US institutional aggressive buying/selling
-	sig.IsAdverseAsk = sig.Velocity1sBps > 3.0 || sig.BasisBps > 5.0  // Surging UP: shorting is dangerous
+	sig.IsAdverseAsk = sig.Velocity1sBps > 3.0 || sig.BasisBps > 5.0   // Surging UP: shorting is dangerous
 	sig.IsAdverseBid = sig.Velocity1sBps < -3.0 || sig.BasisBps < -5.0 // Dumping DOWN: buying is dangerous
 
 	return *sig
@@ -312,11 +366,98 @@ type CoinbaseStreamIngestor struct {
 	cfg    CoinbaseStreamConfig
 	ring   *engine.SPSCRing
 	oracle *CoinbaseSignalOracle
+	// symIndex maps a base currency (BTC, ETH, ...) to the engine's SymbolID (index in its symbol list).
+	symIndex map[string]uint16
+	symNames []string // engine symbol per SymbolID
+	booksMu  sync.RWMutex
+	books    map[string]*marketdata.L2OrderBook // L2 (or L1 fallback) book, keyed by engine symbol
+	l2Books  map[string]*cbL2Book               // full depth maps for Coinbase level2_batch snapshot/l2update
+	changes  []cbL2Change                       // scratch for handleL2Update (feed goroutine only)
+	noLevel2 atomic.Bool                        // set if server rejects level2_batch so reconnect falls back to ticker-only
 
 	stats StreamStats
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+}
+
+// cbL2Book is one product's full depth. Each side is sorted with its best price last: updates cluster near the top
+// of the book, so an insert or delete only shifts the few levels above it.
+type cbL2Book struct {
+	bids  []marketdata.PriceLevel // ascending price
+	asks  []marketdata.PriceLevel // descending price
+	ready bool
+}
+
+// searchLevel returns the index of price in a side sorted best-last, or where it belongs.
+func searchLevel(side []marketdata.PriceLevel, price float64, isBid bool) int {
+	lo, hi := 0, len(side)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if (isBid && side[mid].Price < price) || (!isBid && side[mid].Price > price) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+// setLevel sets one price level of a side; size <= 0 removes it.
+func setLevel(side []marketdata.PriceLevel, price, size float64, isBid bool) []marketdata.PriceLevel {
+	i := searchLevel(side, price, isBid)
+	found := i < len(side) && side[i].Price == price
+	switch {
+	case size <= 0 && found:
+		return append(side[:i], side[i+1:]...)
+	case size <= 0:
+		return side
+	case found:
+		side[i].Size = size
+		return side
+	}
+	side = append(side, marketdata.PriceLevel{})
+	copy(side[i+1:], side[i:])
+	side[i] = marketdata.PriceLevel{Price: price, Size: size}
+	return side
+}
+
+// parseLevel parses a price level; ok is false for a price or size that is not a usable number.
+func parseLevel(price, size string) (marketdata.PriceLevel, bool) {
+	p, err1 := strconv.ParseFloat(price, 64)
+	s, err2 := strconv.ParseFloat(size, 64)
+	ok := err1 == nil && err2 == nil && p > 0 && !math.IsInf(p, 0) && !math.IsNaN(s) && !math.IsInf(s, 0)
+	return marketdata.PriceLevel{Price: p, Size: s}, ok
+}
+
+// snapshotSide builds one side from a snapshot: sorted best-last, the last entry winning for a repeated price.
+func snapshotSide(raw [][2]string, isBid bool) []marketdata.PriceLevel {
+	side := make([]marketdata.PriceLevel, 0, len(raw)+64)
+	for _, r := range raw {
+		if lvl, ok := parseLevel(r[0], r[1]); ok && lvl.Size > 0 {
+			side = append(side, lvl)
+		}
+	}
+	sort.SliceStable(side, func(i, j int) bool { return (side[i].Price < side[j].Price) == isBid && side[i].Price != side[j].Price })
+	out := side[:0]
+	for _, lvl := range side {
+		if n := len(out); n > 0 && out[n-1].Price == lvl.Price {
+			out[n-1] = lvl
+			continue
+		}
+		out = append(out, lvl)
+	}
+	return out
+}
+
+// topLevels copies the best levels of a side into dst, best first.
+func topLevels(dst *[marketdata.BookDepth]marketdata.PriceLevel, side []marketdata.PriceLevel) []marketdata.PriceLevel {
+	n := 0
+	for i := len(side) - 1; i >= 0 && n < len(dst); i-- {
+		dst[n] = side[i]
+		n++
+	}
+	return dst[:n]
 }
 
 // NewCoinbaseStreamIngestor instantiates the Coinbase WebSocket ingestor.
@@ -348,6 +489,65 @@ func NewCoinbaseStreamIngestor(cfg CoinbaseStreamConfig, ring *engine.SPSCRing, 
 	}
 }
 
+// SetSymbolOrder makes ring events use the engine's symbol order for SymbolID (index in symbols), so
+// Coinbase can be the primary execution feed. Call before Start.
+func (c *CoinbaseStreamIngestor) SetSymbolOrder(symbols []string) {
+	c.symIndex = make(map[string]uint16, len(symbols))
+	c.symNames = make([]string, len(symbols))
+	for i, s := range symbols {
+		c.symIndex[extractBaseCurrency(s)] = uint16(i)
+		c.symNames[i] = strings.ToUpper(s)
+	}
+}
+
+// GetL2Book returns the level-1 book (best bid/ask and sizes from the ticker) for an engine symbol.
+func (c *CoinbaseStreamIngestor) GetL2Book(symbol string) (*marketdata.L2OrderBook, bool) {
+	c.booksMu.RLock()
+	defer c.booksMu.RUnlock()
+	b, ok := c.books[strings.ToUpper(symbol)]
+	if !ok {
+		return nil, false
+	}
+	cp := *b
+	return &cp, true
+}
+
+// CopyL2Book copies the level-1 book for an engine symbol into dst without allocating.
+func (c *CoinbaseStreamIngestor) CopyL2Book(symbol string, dst *marketdata.L2OrderBook) bool {
+	c.booksMu.RLock()
+	defer c.booksMu.RUnlock()
+	b, ok := c.books[symbol]
+	if !ok {
+		b, ok = c.books[strings.ToUpper(symbol)]
+	}
+	if !ok {
+		return false
+	}
+	*dst = *b
+	return true
+}
+
+// IsFallback is always false: the Coinbase ingestor has no REST fallback mode.
+func (c *CoinbaseStreamIngestor) IsFallback() bool { return false }
+
+func (c *CoinbaseStreamIngestor) updateBook(symbol string, bid, bidSz, ask, askSz float64, nowNs int64) {
+	c.booksMu.Lock()
+	defer c.booksMu.Unlock()
+	if c.books == nil {
+		c.books = make(map[string]*marketdata.L2OrderBook)
+	}
+	b := c.books[symbol]
+	if b == nil {
+		b = &marketdata.L2OrderBook{Symbol: symbol}
+		c.books[symbol] = b
+	}
+	b.Bids[0] = marketdata.PriceLevel{Price: bid, Size: bidSz}
+	b.Asks[0] = marketdata.PriceLevel{Price: ask, Size: askSz}
+	b.NumBids, b.NumAsks = 1, 1
+	b.Initialized = true
+	b.LastUpdateID = uint64(nowNs)
+}
+
 // Oracle returns the underlying CoinbaseSignalOracle.
 func (c *CoinbaseStreamIngestor) Oracle() *CoinbaseSignalOracle {
 	return c.oracle
@@ -376,14 +576,15 @@ func (c *CoinbaseStreamIngestor) IsConnected() bool {
 }
 
 // Stats returns connection metrics.
-func (c *CoinbaseStreamIngestor) Stats() (total, depths, trades, gaps, reconnects, fallbacks uint64, lastNs int64) {
+func (c *CoinbaseStreamIngestor) Stats() (total, depths, trades, gaps, reconnects, fallbacks uint64, lastNs, lastRealNs int64) {
 	return c.stats.TotalEvents.Load(),
 		c.stats.DepthUpdates.Load(),
 		c.stats.Trades.Load(),
 		c.stats.GapsDetected.Load(),
 		c.stats.Reconnects.Load(),
 		c.stats.FallbackTicks.Load(),
-		c.stats.LastEventNs.Load()
+		c.stats.LastEventNs.Load(),
+		c.stats.LastEventNs.Load() // Coinbase doesn't track fallback separately
 }
 
 func (c *CoinbaseStreamIngestor) runLoop(ctx context.Context) {
@@ -398,6 +599,7 @@ func (c *CoinbaseStreamIngestor) runLoop(ctx context.Context) {
 		default:
 		}
 
+		connStart := time.Now()
 		err := c.connectAndStream(ctx)
 		c.oracle.connected.Store(false)
 		if ctx.Err() != nil {
@@ -405,11 +607,16 @@ func (c *CoinbaseStreamIngestor) runLoop(ctx context.Context) {
 		}
 
 		c.stats.Reconnects.Add(1)
-		if err != nil {
-			time.Sleep(backoff)
-			backoff = time.Duration(math.Min(float64(backoff*2), float64(c.cfg.ReconnectMax)))
-		} else {
+		if time.Since(connStart) > 15*time.Second || err == nil {
 			backoff = c.cfg.ReconnectBase
+		}
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			backoff = time.Duration(math.Min(float64(backoff*2), float64(c.cfg.ReconnectMax)))
 		}
 	}
 }
@@ -485,6 +692,7 @@ func (c *CoinbaseStreamIngestor) connectAndStream(ctx context.Context) error {
 		"Sec-WebSocket-Key: %s\r\n"+
 		"Sec-WebSocket-Version: 13\r\n\r\n", path, u.Host, keyB64)
 
+	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
 	if _, err := conn.Write([]byte(req)); err != nil {
 		return fmt.Errorf("Coinbase handshake write failed: %w", err)
 	}
@@ -509,21 +717,27 @@ func (c *CoinbaseStreamIngestor) connectAndStream(ctx context.Context) error {
 		}
 	}
 
-	// Subscribe to ticker channel for products
+	// Subscribe to ticker and level2_batch channels for products (fall back to ticker-only if level2_batch is rejected)
 	quotedProds := make([]string, len(c.cfg.Products))
 	for i, p := range c.cfg.Products {
 		quotedProds[i] = fmt.Sprintf(`"%s"`, p)
 	}
-	subMsg := fmt.Sprintf(`{"type":"subscribe","product_ids":[%s],"channels":["ticker"]}`, strings.Join(quotedProds, ","))
+	channels := `"ticker","level2_batch"`
+	if c.noLevel2.Load() {
+		channels = `"ticker"`
+	}
+	subMsg := fmt.Sprintf(`{"type":"subscribe","product_ids":[%s],"channels":[%s]}`, strings.Join(quotedProds, ","), channels)
 	if err := sendWSText(conn, subMsg); err != nil {
 		return fmt.Errorf("Coinbase subscription failed: %w", err)
 	}
+	_ = conn.SetDeadline(time.Time{})
 
 	c.oracle.connected.Store(true)
 
 	// Keepalive ping loop
 	pingCtx, pingCancel := context.WithCancel(ctx)
 	defer pingCancel()
+	var writeMu sync.Mutex
 
 	go func() {
 		ticker := time.NewTicker(c.cfg.PingInterval)
@@ -535,60 +749,139 @@ func (c *CoinbaseStreamIngestor) connectAndStream(ctx context.Context) error {
 			case <-ticker.C:
 				// Coinbase RFC 6455 ping with bounded write deadline
 				pingFrame := []byte{0x89, 0x80, 0x11, 0x22, 0x33, 0x44}
+				writeMu.Lock()
 				_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
-				if _, err := conn.Write(pingFrame); err != nil {
+				_, err := conn.Write(pingFrame)
+				writeMu.Unlock()
+				if err != nil {
 					return
 				}
 			}
 		}
 	}()
 
-	// Frame read loop
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		default:
-		}
+	readTimeout := c.cfg.PingInterval + 10*time.Second
+	if readTimeout < 30*time.Second {
+		readTimeout = 30 * time.Second
+	}
 
-		_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
-		payload, op, err := readWSFrame(br)
+	// Read loop. One buffer is reused for every message, so the feed itself allocates nothing.
+	ws := wsReader{r: br, onPing: func(p []byte) {
+		writeMu.Lock()
+		_ = sendWSPong(conn, p)
+		writeMu.Unlock()
+	}}
+	for ctx.Err() == nil {
+		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+		payload, err := ws.next()
 		if err != nil {
+			c.invalidateBooks()
 			return err
 		}
-
-		if op == 0x8 {
-			return io.EOF
+		if err := c.handleStreamPayload(payload); err != nil {
+			return err
 		}
-		if op == 0x9 { // Ping from Coinbase
-			_ = sendWSPong(conn, payload)
-			continue
-		}
-		if op == 0xA { // Pong in reply to our ping
-			continue
-		}
-		if op != 0x1 && op != 0x2 {
-			continue
-		}
-
-		c.HandleStreamPayload(payload)
 	}
+	return nil
 }
 
-// HandleStreamPayload processes raw Coinbase WebSocket payload bytes with zero heap allocation.
+func (c *CoinbaseStreamIngestor) invalidateBooks() {
+	c.booksMu.Lock()
+	for _, book := range c.books {
+		book.Initialized = false
+		book.NumBids = 0
+		book.NumAsks = 0
+	}
+	for _, l2 := range c.l2Books {
+		l2.ready = false
+		l2.bids, l2.asks = l2.bids[:0], l2.asks[:0]
+	}
+	c.booksMu.Unlock()
+}
+
+var (
+	cbTickerTypeKey   = []byte(`"type":"ticker"`)
+	cbSnapshotTypeKey = []byte(`"type":"snapshot"`)
+	cbL2UpdateTypeKey = []byte(`"type":"l2update"`)
+	cbErrorTypeKey    = []byte(`"type":"error"`)
+	cbProductIDKey    = []byte(`"product_id":`)
+	cbPriceKey        = []byte(`"price":`)
+	cbBestBidKey      = []byte(`"best_bid":`)
+	cbBestAskKey      = []byte(`"best_ask":`)
+	cbLastSizeKey     = []byte(`"last_size":`)
+	cbSideKey         = []byte(`"side":`)
+	cbBestBidSizeKey  = []byte(`"best_bid_size":`)
+	cbBestAskSizeKey  = []byte(`"best_ask_size":`)
+)
+
+func normalizeUniverseSymbolBytes(b []byte) string {
+	switch string(b) {
+	case "BTC-USD", "BTCUSD":
+		return "BTCUSD"
+	case "ETH-USD", "ETHUSD":
+		return "ETHUSD"
+	case "SOL-USD", "SOLUSD":
+		return "SOLUSD"
+	case "BTC-USDC", "BTCUSDC":
+		return "BTCUSDC"
+	case "ETH-USDC", "ETHUSDC":
+		return "ETHUSDC"
+	case "SOL-USDC", "SOLUSDC":
+		return "SOLUSDC"
+	case "BTC-USDT", "BTCUSDT":
+		return "BTCUSDT"
+	case "ETH-USDT", "ETHUSDT":
+		return "ETHUSDT"
+	case "SOL-USDT", "SOLUSDT":
+		return "SOLUSDT"
+	}
+	return NormalizeToUniverseSymbol(string(b))
+}
+
+// HandleStreamPayload processes raw Coinbase WebSocket payload bytes.
 func (c *CoinbaseStreamIngestor) HandleStreamPayload(payload []byte) {
+	_ = c.handleStreamPayload(payload)
+}
+
+func (c *CoinbaseStreamIngestor) handleStreamPayload(payload []byte) error {
 	now := time.Now()
 	nowNs := now.UnixNano()
 	c.stats.LastEventNs.Store(nowNs)
 
+	// The feed puts "type" first, and book updates are most of the traffic: take them before any whole-payload scan.
+	if bytes.HasPrefix(payload, cbL2UpdatePrefix) {
+		c.handleL2Update(payload, nowNs)
+		return nil
+	}
+
+	// Check for error messages from Coinbase
+	if bytes.Contains(payload, cbErrorTypeKey) {
+		c.invalidateBooks()
+		lower := strings.ToLower(string(payload))
+		if !c.noLevel2.Load() && strings.Contains(lower, "level2") {
+			c.noLevel2.Store(true)
+			return fmt.Errorf("coinbase level2_batch rejected; falling back to ticker-only")
+		}
+		return nil
+	}
+
+	if bytes.Contains(payload, cbL2UpdateTypeKey) {
+		c.handleL2Update(payload, nowNs)
+		return nil
+	}
+	if bytes.Contains(payload, cbSnapshotTypeKey) {
+		c.handleL2Snapshot(payload, nowNs)
+		return nil
+	}
+
 	// Quick check for ticker frame
-	if !bytes.Contains(payload, []byte(`"type":"ticker"`)) {
-		return
+	if !bytes.Contains(payload, cbTickerTypeKey) {
+		return nil
 	}
 
 	symbol, price, bestBid, bestAsk, lastSize, isBuy, ok := FastParseCoinbaseTicker(payload)
 	if !ok || price <= 0 {
-		return
+		return nil
 	}
 
 	// Update Oracle in memory
@@ -603,41 +896,198 @@ func (c *CoinbaseStreamIngestor) HandleStreamPayload(payload []byte) {
 		if isBuy {
 			side = 1
 		}
-		var symID uint16
-		base := extractBaseCurrency(symbol)
-		switch base {
-		case "BTC":
-			symID = 0
-		case "ETH":
-			symID = 1
-		case "SOL":
-			symID = 2
-		default:
-			symID = 0
+		symID, engSym, known := c.resolveEngineSymbol(symbol)
+		if !known {
+			return nil
 		}
-
-		c.ring.Push(engine.MarketEvent{
+		// If level2_batch hasn't populated this symbol yet, push L1 top-of-book first.
+		if bestBid > 0 && bestAsk >= bestBid && !c.isL2Ready(engSym) {
+			if c.symNames != nil {
+				c.updateBook(engSym, bestBid, nonNeg(fastExtractJSONFloat(payload, cbBestBidSizeKey)),
+					bestAsk, nonNeg(fastExtractJSONFloat(payload, cbBestAskSizeKey)), nowNs)
+			}
+			if !c.ring.Push(engine.MarketEvent{
+				Timestamp: nowNs,
+				Sequence:  uint64(nowNs),
+				Price:     (bestBid + bestAsk) / 2,
+				Kind:      1, // Depth
+				SymbolID:  symID,
+				Flags:     VenueCoinbase,
+			}) {
+				c.stats.RingDrops.Add(1)
+			}
+			c.stats.DepthUpdates.Add(1)
+		}
+		if !c.ring.Push(engine.MarketEvent{
 			Timestamp: nowNs,
-			Sequence:  uint64(nowNs),
+			Sequence:  uint64(nowNs) + 1,
 			Price:     price,
 			Size:      lastSize,
 			Side:      side,
 			Kind:      0, // Trade
 			SymbolID:  symID,
 			Flags:     VenueCoinbase,
-		})
+		}) {
+			c.stats.RingDrops.Add(1)
+		}
 	}
+	return nil
+}
+
+func (c *CoinbaseStreamIngestor) resolveEngineSymbol(symbol string) (uint16, string, bool) {
+	base := extractBaseCurrency(symbol)
+	if c.symIndex != nil {
+		id, known := c.symIndex[base]
+		if !known {
+			return 0, "", false
+		}
+		engSym := symbol
+		if int(id) < len(c.symNames) && c.symNames[id] != "" {
+			engSym = c.symNames[id]
+		}
+		return id, engSym, true
+	}
+	var symID uint16
+	switch base {
+	case "ETH":
+		symID = 1
+	case "SOL":
+		symID = 2
+	}
+	return symID, symbol, true
+}
+
+func (c *CoinbaseStreamIngestor) isL2Ready(engSym string) bool {
+	c.booksMu.RLock()
+	defer c.booksMu.RUnlock()
+	if c.l2Books == nil {
+		return false
+	}
+	l2 := c.l2Books[engSym]
+	return l2 != nil && l2.ready
+}
+
+type cbL2SnapshotMsg struct {
+	ProductID string      `json:"product_id"`
+	Bids      [][2]string `json:"bids"`
+	Asks      [][2]string `json:"asks"`
+}
+
+type cbL2UpdateMsg struct {
+	ProductID string      `json:"product_id"`
+	Changes   [][3]string `json:"changes"`
+}
+
+func (c *CoinbaseStreamIngestor) handleL2Snapshot(payload []byte, nowNs int64) {
+	var msg cbL2SnapshotMsg
+	if err := json.Unmarshal(payload, &msg); err != nil || msg.ProductID == "" {
+		return
+	}
+	normSym := normalizeUniverseSymbolBytes([]byte(msg.ProductID))
+	symID, engSym, known := c.resolveEngineSymbol(normSym)
+	if !known {
+		return
+	}
+
+	l2 := &cbL2Book{bids: snapshotSide(msg.Bids, true), asks: snapshotSide(msg.Asks, false), ready: true}
+	c.booksMu.Lock()
+	if c.l2Books == nil {
+		c.l2Books = make(map[string]*cbL2Book)
+	}
+	c.l2Books[engSym] = l2
+	mid, hasMid := c.projectL2BookLocked(engSym, l2, nowNs)
+	c.booksMu.Unlock()
+
+	if hasMid && c.ring != nil {
+		c.stats.DepthUpdates.Add(1)
+		c.stats.TotalEvents.Add(1)
+		if !c.ring.Push(engine.MarketEvent{
+			Timestamp: nowNs,
+			Sequence:  uint64(nowNs),
+			Price:     mid,
+			Kind:      1,
+			SymbolID:  symID,
+			Flags:     VenueCoinbase,
+		}) {
+			c.stats.RingDrops.Add(1)
+		}
+	}
+}
+
+func (c *CoinbaseStreamIngestor) handleL2Update(payload []byte, nowNs int64) {
+	product, changes, ok := parseL2Update(payload, c.changes[:0])
+	if !ok {
+		product, changes, ok = decodeL2Update(payload, changes[:0])
+	}
+	c.changes = changes // keep the grown buffer
+	if !ok {
+		return
+	}
+	normSym := normalizeUniverseSymbolBytes(product)
+	symID, engSym, known := c.resolveEngineSymbol(normSym)
+	if !known {
+		return
+	}
+
+	c.booksMu.Lock()
+	if c.l2Books == nil {
+		c.booksMu.Unlock()
+		return
+	}
+	l2 := c.l2Books[engSym]
+	if l2 == nil || !l2.ready {
+		c.booksMu.Unlock()
+		return
+	}
+	for _, ch := range changes {
+		if ch.bid {
+			l2.bids = setLevel(l2.bids, ch.lvl.Price, ch.lvl.Size, true)
+		} else {
+			l2.asks = setLevel(l2.asks, ch.lvl.Price, ch.lvl.Size, false)
+		}
+	}
+	mid, hasMid := c.projectL2BookLocked(engSym, l2, nowNs)
+	c.booksMu.Unlock()
+
+	if hasMid && c.ring != nil {
+		c.stats.DepthUpdates.Add(1)
+		c.stats.TotalEvents.Add(1)
+		if !c.ring.Push(engine.MarketEvent{
+			Timestamp: nowNs,
+			Sequence:  uint64(nowNs),
+			Price:     mid,
+			Kind:      1,
+			SymbolID:  symID,
+			Flags:     VenueCoinbase,
+		}) {
+			c.stats.RingDrops.Add(1)
+		}
+	}
+}
+
+func (c *CoinbaseStreamIngestor) projectL2BookLocked(engSym string, l2 *cbL2Book, nowNs int64) (float64, bool) {
+	if c.books == nil {
+		c.books = make(map[string]*marketdata.L2OrderBook)
+	}
+	b := c.books[engSym]
+	if b == nil {
+		b = &marketdata.L2OrderBook{Symbol: engSym}
+		c.books[engSym] = b
+	}
+	var bidBuf, askBuf [marketdata.BookDepth]marketdata.PriceLevel
+	bids, asks := topLevels(&bidBuf, l2.bids), topLevels(&askBuf, l2.asks)
+	b.SetSnapshot(uint64(nowNs), bids, asks)
+	return b.MidPrice()
 }
 
 // FastParseCoinbaseTicker extracts ticker data from Coinbase JSON with 0 allocations.
 func FastParseCoinbaseTicker(payload []byte) (symbol string, price, bestBid, bestAsk, lastSize float64, isBuy bool, ok bool) {
 	// 1. Extract product_id
-	pIDKey := []byte(`"product_id":`)
-	idx := bytes.Index(payload, pIDKey)
+	idx := bytes.Index(payload, cbProductIDKey)
 	if idx < 0 {
 		return "", 0, 0, 0, 0, false, false
 	}
-	rest := payload[idx+len(pIDKey):]
+	rest := payload[idx+len(cbProductIDKey):]
 	for len(rest) > 0 && rest[0] <= ' ' {
 		rest = rest[1:]
 	}
@@ -649,13 +1099,13 @@ func FastParseCoinbaseTicker(payload []byte) (symbol string, price, bestBid, bes
 	if end <= 0 {
 		return "", 0, 0, 0, 0, false, false
 	}
-	symbol = NormalizeToUniverseSymbol(string(rest[:end]))
+	symbol = normalizeUniverseSymbolBytes(rest[:end])
 
 	// 2. Extract price
-	price = fastExtractJSONFloat(payload, []byte(`"price":`))
-	bestBid = fastExtractJSONFloat(payload, []byte(`"best_bid":`))
-	bestAsk = fastExtractJSONFloat(payload, []byte(`"best_ask":`))
-	lastSize = fastExtractJSONFloat(payload, []byte(`"last_size":`))
+	price = fastExtractJSONFloat(payload, cbPriceKey)
+	bestBid = fastExtractJSONFloat(payload, cbBestBidKey)
+	bestAsk = fastExtractJSONFloat(payload, cbBestAskKey)
+	lastSize = fastExtractJSONFloat(payload, cbLastSizeKey)
 
 	if math.IsNaN(price) || math.IsInf(price, 0) || price <= 0 {
 		return "", 0, 0, 0, 0, false, false
@@ -671,9 +1121,8 @@ func FastParseCoinbaseTicker(payload []byte) (symbol string, price, bestBid, bes
 	}
 
 	// 3. Extract side ("buy" vs "sell")
-	sideKey := []byte(`"side":`)
-	if sIdx := bytes.Index(payload, sideKey); sIdx >= 0 {
-		sRest := payload[sIdx+len(sideKey):]
+	if sIdx := bytes.Index(payload, cbSideKey); sIdx >= 0 {
+		sRest := payload[sIdx+len(cbSideKey):]
 		for len(sRest) > 0 && (sRest[0] <= ' ' || sRest[0] == '"') {
 			sRest = sRest[1:]
 		}
@@ -683,6 +1132,13 @@ func FastParseCoinbaseTicker(payload []byte) (symbol string, price, bestBid, bes
 	}
 
 	return symbol, price, bestBid, bestAsk, lastSize, isBuy, true
+}
+
+func nonNeg(x float64) float64 {
+	if math.IsNaN(x) || math.IsInf(x, 0) || x < 0 {
+		return 0
+	}
+	return x
 }
 
 func fastExtractJSONFloat(payload, key []byte) float64 {

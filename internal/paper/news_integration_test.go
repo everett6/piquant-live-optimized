@@ -17,14 +17,14 @@ func TestDryRunEngine_NewsExploitDefense(t *testing.T) {
 	}
 	defer os.RemoveAll(tmpDir)
 
-	cfg := DefaultDryRunConfig(tmpDir)
+	cfg := testDryRunConfig(tmpDir)
 	cfg.StateFile = filepath.Join(tmpDir, "state.json")
 	cfg.JournalFile = filepath.Join(tmpDir, "journal.jsonl")
 	cfg.EnableNewsPipeline = true
 	cfg.OrderLatency = 10 * time.Millisecond
 
 	ring := engine.NewSPSCRing(1024)
-	stream := NewMarketStreamIngestor(DefaultStreamConfig(), ring)
+	stream := NewMarketStreamIngestor(testStreamConfig(), ring)
 
 	dryRun, err := NewDryRunEngine(cfg, ring, stream)
 	if err != nil {

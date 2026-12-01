@@ -2,7 +2,7 @@ package marketdata
 
 import (
 	"bytes"
-	"math"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -114,29 +114,33 @@ func parseFastFloat(b []byte) (float64, bool) {
 		return 0, false
 	}
 
+	num := b
 	hasDigits := false
-	var intPart uint64
+	var mant uint64 // all digits, decimal point removed
+	sig := 0        // significant digits held in mant
+	fracDigits := 0
 	i := 0
-	for i < len(b) && b[i] >= '0' && b[i] <= '9' {
-		intPart = intPart*10 + uint64(b[i]-'0')
-		i++
+	digit := func(c byte) {
+		if sig > 0 || c != '0' {
+			sig++
+		}
+		if sig <= 19 {
+			mant = mant*10 + uint64(c-'0')
+		}
 		hasDigits = true
 	}
-
-	var fracPart uint64
-	var fracDiv uint64 = 1
+	for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+		digit(b[i])
+		i++
+	}
 	if i < len(b) && b[i] == '.' {
 		i++
 		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
-			if fracDiv < 1000000000000000000 {
-				fracPart = fracPart*10 + uint64(b[i]-'0')
-				fracDiv *= 10
-			}
+			digit(b[i])
+			fracDigits++
 			i++
-			hasDigits = true
 		}
 	}
-
 	if !hasDigits {
 		return 0, false
 	}
@@ -145,15 +149,15 @@ func parseFastFloat(b []byte) (float64, bool) {
 	if i < len(b) && (b[i] == 'e' || b[i] == 'E') {
 		i++
 		expNeg := false
-		if i < len(b) && b[i] == '-' {
-			expNeg = true
-			i++
-		} else if i < len(b) && b[i] == '+' {
+		if i < len(b) && (b[i] == '-' || b[i] == '+') {
+			expNeg = b[i] == '-'
 			i++
 		}
 		expDigits := false
 		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
-			exp = exp*10 + int(b[i]-'0')
+			if exp < 10000 { // far beyond float64 range already; stop before the int can wrap
+				exp = exp*10 + int(b[i]-'0')
+			}
 			i++
 			expDigits = true
 		}
@@ -163,31 +167,40 @@ func parseFastFloat(b []byte) (float64, bool) {
 		if expNeg {
 			exp = -exp
 		}
-	}
-
-	// Any trailing characters must be whitespace
-	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
-		i++
+		if exp < -324 || exp > 308 {
+			return 0, false
+		}
 	}
 	if i < len(b) {
 		return 0, false
 	}
 
-	val := float64(intPart) + float64(fracPart)/float64(fracDiv)
-	if exp != 0 {
-		if exp < -324 || exp > 308 {
+	// A mantissa below 2^53 and a power of ten up to 10^22 are both exact float64s, so one multiply or divide is
+	// correctly rounded (Clinger's fast path). Anything longer goes to strconv.
+	var val float64
+	exp10 := exp - fracDigits
+	switch {
+	case sig <= 19 && mant < 1<<53 && exp10 >= -22 && exp10 <= 22:
+		val = float64(mant)
+		if exp10 < 0 {
+			val /= pow10[-exp10]
+		} else {
+			val *= pow10[exp10]
+		}
+	default:
+		var err error
+		if val, err = strconv.ParseFloat(string(num), 64); err != nil {
 			return 0, false
 		}
-		val *= math.Pow10(exp)
 	}
 	if negative {
 		val = -val
 	}
-	if math.IsNaN(val) || math.IsInf(val, 0) {
-		return 0, false
-	}
 	return val, true
 }
+
+var pow10 = [...]float64{1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+	1e17, 1e18, 1e19, 1e20, 1e21, 1e22}
 
 // parseFastUint parses an unsigned integer from ASCII bytes with 0 allocations.
 func parseFastUint(b []byte) (uint64, bool) {
@@ -208,7 +221,11 @@ func parseFastUint(b []byte) (uint64, bool) {
 		if c < '0' || c > '9' {
 			return 0, false
 		}
-		val = val*10 + uint64(c-'0')
+		d := uint64(c - '0')
+		if val > (1<<64-1-d)/10 {
+			return 0, false // would overflow
+		}
+		val = val*10 + d
 	}
 	return val, true
 }
@@ -237,6 +254,9 @@ func parseFastInt(b []byte) (int64, bool) {
 	u, ok := parseFastUint(b)
 	if !ok {
 		return 0, false
+	}
+	if u > 1<<63-1 {
+		return 0, false // outside int64 (MinInt64 itself never appears in a feed)
 	}
 	if neg {
 		return -int64(u), true

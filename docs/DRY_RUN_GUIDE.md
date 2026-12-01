@@ -33,7 +33,7 @@ To run interactively in the foreground:
 # Standard 14-day dry run with default $100,000 USDT capital (pure live Binance feeds, fallback off):
 piquant dry-run
 
-# Opt-in to local synthetic fallback during network outages (paper PnL & quoting paused while offline):
+# Flag the feed as fallback during network outages (no synthetic prices; paper PnL & quoting paused):
 piquant dry-run --fallback
 
 # Specifying custom Binance WebSocket gateway (e.g. US or direct vision feed):
@@ -82,7 +82,7 @@ Sample output:
 ## 3. Data Integrity & Realistic Execution Architecture
 
 ### Pure Live Feed Isolation & Fallback Policy
-1. **Default Opt-In (`--fallback=false`)**: By default, `piquant dry-run` runs strictly on live exchange feeds. If network drops occur, the engine will NOT generate synthetic ticks unless `--fallback` is explicitly provided.
+1. **Default Opt-In (`--fallback=false`)**: By default, `piquant dry-run` runs strictly on live exchange feeds. If network drops occur, the engine never generates synthetic ticks. `--fallback` only flags the feed as fallback while it is offline or stale.
 2. **PnL Freezing During Feed Down**: While in fallback mode, quoting and order fills are strictly paused, mark prices remain frozen, and cumulative offline duration is tracked under `feed_down_seconds`.
 3. **Data Source Tagging**: Every executed trade in `data/paper/dryrun_journal.jsonl`, the `/api/paper/dryrun` payload, the blotter UI banner, and CLI `--status` are explicitly tagged with `data_source = live|fallback`.
 
@@ -153,4 +153,4 @@ To run the dry run 24/7 as an autonomous daemon that restarts across power cycle
 
 - **Max Drawdown Gate**: If portfolio drawdown reaches **2.0%** from peak equity, the `DryRunEngine` halts all new orders immediately and flags `circuit_halted: true`.
 - **Microstructure Circuit Breaker**: If order book spread blows out beyond median threshold or VPIN toxicity spikes, quotes are pulled automatically.
-- **Fail-Safe Fallback**: If the internet connection drops or Binance rate-limits, the `MarketStreamIngestor` activates its local fallback generator to prevent engine stalls, then automatically reconnects with exponential backoff.
+- **Fail-Safe Fallback**: If the internet connection drops or Binance rate-limits, the `MarketStreamIngestor` publishes nothing (with `--fallback` it also flags the feed as fallback) and reconnects with exponential backoff.

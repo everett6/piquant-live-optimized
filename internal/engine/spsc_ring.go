@@ -40,6 +40,10 @@ type SPSCRing struct {
 
 	mask uint64
 	buf  []MarketEvent
+
+	// Blocking wait (see Wait). The producer only reads waiting, which changes when the consumer goes idle.
+	waiting atomic.Bool
+	wake    chan struct{}
 }
 
 // NewSPSCRing allocates an SPSCRing with capacity rounded up to the next power of two.
@@ -53,6 +57,40 @@ func NewSPSCRing(capacity int) *SPSCRing {
 	return &SPSCRing{
 		mask: uint64(capacity - 1),
 		buf:  make([]MarketEvent, capacity),
+		wake: make(chan struct{}, 1),
+	}
+}
+
+// signal wakes a consumer blocked in Wait. It runs after head is published: the atomics are sequentially
+// consistent, so either this load sees waiting set, or Wait's re-check sees the new head.
+func (r *SPSCRing) signal() {
+	if r.waiting.Load() {
+		select {
+		case r.wake <- struct{}{}:
+		default: // a wake-up is already pending
+		}
+	}
+}
+
+// Wait blocks the consumer until the ring has an event or done is closed, and reports whether an event is ready.
+// Unlike sleep-polling it adds no polling delay and costs nothing while the ring is empty. Consumer only.
+func (r *SPSCRing) Wait(done <-chan struct{}) bool {
+	for {
+		if r.Len() > 0 {
+			return true
+		}
+		r.waiting.Store(true)
+		if r.Len() > 0 {
+			r.waiting.Store(false)
+			return true
+		}
+		select {
+		case <-r.wake:
+			r.waiting.Store(false)
+		case <-done:
+			r.waiting.Store(false)
+			return r.Len() > 0
+		}
 	}
 }
 
@@ -84,6 +122,7 @@ func (r *SPSCRing) Push(event MarketEvent) bool {
 
 	r.buf[h&r.mask] = event
 	r.head.Store(h + 1)
+	r.signal()
 	return true
 }
 
@@ -161,6 +200,7 @@ func (r *SPSCRing) PushBatch(events []MarketEvent) int {
 	}
 
 	r.head.Store(h + uint64(n))
+	r.signal()
 	return n
 }
 

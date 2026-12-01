@@ -114,7 +114,7 @@ func PinCPUs(set CPUSet) error {
 	if runtime.GOOS != "linux" {
 		return ErrUnsupported
 	}
-	return setAffinity(&set.bits[0])
+	return setAffinity(&set.bits)
 }
 
 // PinCPU is shorthand for PinCPUs(Single(cpu)).
@@ -240,6 +240,9 @@ func ParseCPUSet(s string) (CPUSet, error) {
 			if b, err = strconv.Atoi(strings.TrimSpace(hi)); err != nil {
 				return set, fmt.Errorf("system: bad cpu list %q: %w", s, err)
 			}
+		}
+		if a < 0 || b < a || b >= 1024 {
+			return set, fmt.Errorf("system: bad cpu list %q: cpus run from 0 to 1023", s)
 		}
 		for c := a; c <= b; c++ {
 			set.Add(c)

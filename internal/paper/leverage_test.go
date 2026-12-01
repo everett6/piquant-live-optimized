@@ -6,6 +6,7 @@ import (
 
 func TestDynamicLeverageController_CalmRegime(t *testing.T) {
 	cfg := DefaultDynamicLeverageConfig()
+	cfg.BaseLeverage, cfg.MaxLeverage = 2.5, 3.5
 	ctrl := NewDynamicLeverageController(cfg)
 
 	// In calm regime: vol=15bps, vpin=0.25, hawkes=0.50, dd=0.10%

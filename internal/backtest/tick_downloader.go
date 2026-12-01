@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -378,13 +379,19 @@ func ParseAggTradeCSV(r io.Reader, onTick func(tick *AggTradeTick) error) error 
 				}
 
 				ms := int64(transactMs)
-				if ms == prevMs {
-					microOffset += 1000 // Synthesize 1 microsecond offset for consecutive intra-ms trades
+				var timestampNs int64
+				if ms >= 100_000_000_000_000 {
+					// Binance spot archives switched to microsecond timestamps on 2025-01-01 (16 digits).
+					timestampNs = ms * 1_000
 				} else {
-					prevMs = ms
-					microOffset = 0
+					if ms == prevMs {
+						microOffset += 1000 // Synthesize 1 microsecond offset for consecutive intra-ms trades
+					} else {
+						prevMs = ms
+						microOffset = 0
+					}
+					timestampNs = ms*1_000_000 + microOffset
 				}
-				timestampNs := ms*1_000_000 + microOffset
 
 				scratchTick.TradeID = tradeID
 				scratchTick.Price = price
@@ -581,7 +588,34 @@ func StreamPQBin(r io.Reader, onTick func(tick *AggTradeTick) error) (*PQBinHead
 }
 
 // LoadPQBinFile streams a file on disk into onTick.
+// Supports both raw .pqbin files and zstd-compressed .pqbin.zst files.
 func LoadPQBinFile(path string, onTick func(tick *AggTradeTick) error) (*PQBinHeader, error) {
+	if strings.HasSuffix(strings.ToLower(path), ".zst") {
+		cmd := exec.Command("zstd", "-dc", path)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		pipe, err := cmd.StdoutPipe()
+		if err != nil {
+			return nil, fmt.Errorf("zstd stdout pipe for %s: %w", path, err)
+		}
+		if err := cmd.Start(); err != nil {
+			return nil, fmt.Errorf("start zstd for %s: %w", path, err)
+		}
+		br := bufio.NewReaderSize(pipe, 1<<20)
+		hdr, streamErr := StreamPQBin(br, onTick)
+		waitErr := cmd.Wait()
+		if streamErr != nil {
+			if waitErr != nil {
+				return hdr, fmt.Errorf("stream zst %s: %w (zstd: %v: %s)", path, streamErr, waitErr, strings.TrimSpace(stderr.String()))
+			}
+			return hdr, streamErr
+		}
+		if waitErr != nil {
+			return hdr, fmt.Errorf("zstd -dc %s failed: %w (%s)", path, waitErr, strings.TrimSpace(stderr.String()))
+		}
+		return hdr, nil
+	}
+
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open pqbin file %s: %w", path, err)

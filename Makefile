@@ -9,7 +9,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.bui
 BIN     := bin
 TARGET  ?= $(BIN)/piquant
 
-.PHONY: all build test race vet fmt bench cross clean install dist package
+.PHONY: all build test race vet fmt bench alpha-loop cross clean install dist package
 
 all: fmt vet test build
 
@@ -39,7 +39,7 @@ test:
 
 ## race: the same suite under the race detector (needed after any goroutine change)
 race:
-	CGO_ENABLED=0 $(GO) test -race ./...
+	CGO_ENABLED=1 $(GO) test -race ./...
 
 ## vet: static checks
 vet:
@@ -58,6 +58,11 @@ cross:
 ## bench: hot-path benchmarks (run on the target board, not the dev PC)
 bench:
 	$(GO) test -run '^$$' -bench . -benchmem ./internal/orderbook ./internal/features ./internal/models/... ./internal/telemetry
+
+## alpha-loop: test scripts/alpha_loop.py, then run it in diagnostic mode (no edits, no network, no restarts)
+alpha-loop:
+	python3 scripts/test_alpha_loop.py
+	python3 scripts/alpha_loop.py --dry-run
 
 ## clean
 clean:

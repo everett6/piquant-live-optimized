@@ -212,6 +212,24 @@ func TestWatchdogRunStopsFeedingStaleLoop(t *testing.T) {
 		t.Fatalf("status = %+v, want stale", st)
 	}
 	(Watchdog{}).Stop(true)
+	if err := (Watchdog{}).Kick(); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("Kick after Stop err = %v, want ErrUnsupported", err)
+	}
+}
+
+func TestWatchdogRunStopDisarmNoRace(t *testing.T) {
+	dev := fakeWatchdog(t, 50*time.Millisecond)
+	(Watchdog{}).Run(2*time.Millisecond, 50*time.Millisecond)
+	for i := 0; i < 5; i++ {
+		(Watchdog{}).Beat()
+		time.Sleep(2 * time.Millisecond)
+	}
+	if err := (Watchdog{}).Stop(true); err != nil {
+		t.Fatalf("Stop(true): %v", err)
+	}
+	if dev.n.Load() == 0 {
+		t.Fatal("expected at least one write including disarm 'V'")
+	}
 }
 
 func TestRuntimeInfo(t *testing.T) {
@@ -230,5 +248,16 @@ func TestSetRealtimeDoesNotPanic(t *testing.T) {
 	err := SetRealtime(10)
 	if err != nil && runtime.GOOS == "linux" {
 		t.Logf("SCHED_FIFO unavailable (expected without CAP_SYS_NICE): %v", err)
+	}
+}
+
+func TestParseCPUSetRejectsBadRanges(t *testing.T) {
+	for _, s := range []string{"0-99999999999", "3-1", "1024", "-1"} {
+		if _, err := ParseCPUSet(s); err == nil {
+			t.Errorf("%q accepted", s)
+		}
+	}
+	if set, err := ParseCPUSet("2-3,130,1023"); err != nil || !set.Has(130) || !set.Has(1023) || set.Has(4) {
+		t.Errorf("%v %v", set, err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"os"
@@ -13,7 +14,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 // NewsScope differentiates broad macroeconomic news from asset-specific micro news.
@@ -65,10 +68,10 @@ type NewsItem struct {
 	Summary          string       `json:"summary,omitempty"`
 	Source           string       `json:"source"`
 	URL              string       `json:"url,omitempty"`
-	AffectedSymbols  []string     `json:"affected_symbols"` // Empty means market-wide
-	SentimentScore   float64      `json:"sentiment_score"`  // [-1.0, +1.0]: positive = bullish, negative = bearish
-	UrgencyScore     float64      `json:"urgency_score"`    // [0.0, 1.0]: how fast market prices in the news
-	ConfidenceScore  float64      `json:"confidence_score"` // [0.0, 1.0]: NLP classification confidence
+	AffectedSymbols  []string     `json:"affected_symbols"`   // Empty means market-wide
+	SentimentScore   float64      `json:"sentiment_score"`    // [-1.0, +1.0]: positive = bullish, negative = bearish
+	UrgencyScore     float64      `json:"urgency_score"`      // [0.0, 1.0]: how fast market prices in the news
+	ConfidenceScore  float64      `json:"confidence_score"`   // [0.0, 1.0]: NLP classification confidence
 	IsAdverseExploit bool         `json:"is_adverse_exploit"` // True if hack/exploit/critical vulnerability
 }
 
@@ -82,6 +85,10 @@ type NewsSentimentReport struct {
 	SpreadMultipliers map[string]float64 `json:"spread_multipliers"` // Dynamic spread expansion multiplier
 	ActiveAlerts      []NewsItem         `json:"active_alerts"`      // Breaking news in active decay window
 	LastUpdated       time.Time          `json:"last_updated"`
+	FeedsOK           int                `json:"feeds_ok"`        // feeds fetched successfully in the last sync
+	FeedsFailed       int                `json:"feeds_failed"`    // feeds that failed in the last sync
+	LastSyncItems     int                `json:"last_sync_items"` // headlines parsed in the last sync
+	LastSync          time.Time          `json:"last_sync"`
 }
 
 // NewsPipeline manages macro and micro news ingestion, NLP sentiment extraction,
@@ -93,9 +100,25 @@ type NewsPipeline struct {
 	cacheFile  string
 	syncURL    string
 	lastSync   time.Time
+	feedsOK    int
+	feedsFail  int
+	syncItems  int
 	httpClient *http.Client
 	stopCh     chan struct{}
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
+
+	// Evaluate is called on every market tick but news only changes on ingest/sync. A report is reused for
+	// up to newsEvalCacheTTL unless the pipeline changed (ver bumps on every write).
+	ver      atomic.Uint64
+	repMu    sync.Mutex
+	repCache NewsSentimentReport
+	repAt    time.Time
+	repVer   uint64
+	repOK    bool
 }
+
+const newsEvalCacheTTL = time.Second
 
 // NewNewsPipeline initializes the autonomous macro/micro news intelligence pipeline.
 func NewNewsPipeline(dataDir, syncURL string) *NewsPipeline {
@@ -106,7 +129,8 @@ func NewNewsPipeline(dataDir, syncURL string) *NewsPipeline {
 		syncURL:    syncURL,
 		httpClient: &http.Client{Timeout: 6 * time.Second},
 		stopCh:     make(chan struct{}),
-		items:      getEmbeddedFallbackNews(),
+		// Start empty: only real ingested headlines (or the on-disk cache) may influence trading.
+		items: nil,
 	}
 
 	_ = p.loadCache()
@@ -123,6 +147,7 @@ func (p *NewsPipeline) Ingest(item NewsItem) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	defer p.ver.Add(1)
 
 	// Dedup by title / ID
 	for _, existing := range p.items {
@@ -141,7 +166,15 @@ func (p *NewsPipeline) Ingest(item NewsItem) {
 		p.items = p.items[:500]
 	}
 
-	_ = p.saveCacheLocked()
+	// Save cache without holding the lock during I/O
+	itemsCopy := make([]NewsItem, len(p.items))
+	copy(itemsCopy, p.items)
+	cacheFile := p.cacheFile
+	p.mu.Unlock()
+	if err := p.saveCacheUnlocked(itemsCopy, cacheFile); err != nil {
+		log.Printf("macro/news: save cache %s: %v", cacheFile, err)
+	}
+	p.mu.Lock()
 }
 
 // IngestRawHeadline ingests an unclassified raw headline, automatically applying the high-speed NLP classifier.
@@ -158,6 +191,11 @@ func (p *NewsPipeline) Analyze(title, summary, source, url string, eventTime tim
 	}
 
 	text := strings.ToLower(title + " " + summary)
+	norm := normalizeWords(text)
+	// kw matches whole words or phrases only ("hack" must not match "hackathon", "ada" not "canada").
+	kw := func(term string) bool { return containsWord(norm, term) }
+	// stem matches a word prefix ("liquidat" matches "liquidation", "liquidated").
+	stem := func(prefix string) bool { return strings.Contains(norm, " "+strings.TrimSpace(normalizeWords(prefix))) }
 	scope := ScopeMacro
 	category := CatGeneralCrypto
 	impact := ImpactUrgentLow
@@ -168,14 +206,14 @@ func (p *NewsPipeline) Analyze(title, summary, source, url string, eventTime tim
 
 	// 1. Entity & Symbol Extraction
 	var affectedSymbols []string
-	hasBTC := strings.Contains(text, "btc") || strings.Contains(text, "bitcoin") || strings.Contains(text, "satoshi")
-	hasETH := strings.Contains(text, "eth") || strings.Contains(text, "ethereum") || strings.Contains(text, "vitalik") || strings.Contains(text, "erc20")
-	hasSOL := strings.Contains(text, "sol") || strings.Contains(text, "solana")
-	hasBNB := strings.Contains(text, "bnb") || strings.Contains(text, "binance coin") || strings.Contains(text, " cz ")
-	hasXRP := strings.Contains(text, "xrp") || strings.Contains(text, "ripple")
-	hasDOGE := strings.Contains(text, "doge") || strings.Contains(text, "dogecoin")
-	hasADA := strings.Contains(text, "ada") || strings.Contains(text, "cardano")
-	hasAVAX := strings.Contains(text, "avax") || strings.Contains(text, "avalanche")
+	hasBTC := kw("btc") || kw("bitcoin") || kw("satoshi")
+	hasETH := kw("eth") || kw("ethereum") || kw("vitalik") || kw("erc20")
+	hasSOL := kw("sol") || kw("solana")
+	hasBNB := kw("bnb") || kw("binance coin") || kw(" cz ")
+	hasXRP := kw("xrp") || kw("ripple")
+	hasDOGE := kw("doge") || kw("dogecoin")
+	hasADA := kw("ada") || kw("cardano")
+	hasAVAX := kw("avax") || kw("avalanche")
 
 	if hasBTC {
 		affectedSymbols = append(affectedSymbols, "BTCUSDT", "BTCUSDC")
@@ -203,41 +241,41 @@ func (p *NewsPipeline) Analyze(title, summary, source, url string, eventTime tim
 	}
 
 	// 2. Keyword Classification: Micro vs Macro & Taxonomy
-	isStableDepeg := (strings.Contains(text, "depeg") || strings.Contains(text, "lost peg") || strings.Contains(text, "below $1") || strings.Contains(text, "below 1$") || strings.Contains(text, "breaks peg")) &&
-		(strings.Contains(text, "usdt") || strings.Contains(text, "usdc") || strings.Contains(text, "dai") || strings.Contains(text, "stablecoin"))
+	isStableDepeg := (kw("depeg") || kw("lost peg") || kw("below $1") || kw("below 1$") || kw("breaks peg")) &&
+		(kw("usdt") || kw("usdc") || kw("dai") || kw("stablecoin"))
 
-	isMicroHack := strings.Contains(text, "hack") || strings.Contains(text, "exploit") ||
-		strings.Contains(text, "drained") || strings.Contains(text, "stolen") ||
-		strings.Contains(text, "theft") || strings.Contains(text, "vulnerability") ||
-		strings.Contains(text, "rugpull") || strings.Contains(text, "bridge attack") ||
-		strings.Contains(text, "flash loan attack") || strings.Contains(text, "private key compromise") ||
-		strings.Contains(text, "oracle manipulation") || strings.Contains(text, "sandwich attack")
+	isMicroHack := kw("hack") || kw("exploit") ||
+		kw("drained") || kw("stolen") ||
+		kw("theft") || kw("vulnerability") ||
+		kw("rugpull") || kw("bridge attack") ||
+		kw("flash loan attack") || kw("private key compromise") ||
+		kw("oracle manipulation") || kw("sandwich attack")
 
-	isMicroUpgrade := strings.Contains(text, "halving") || strings.Contains(text, "upgrade") ||
-		strings.Contains(text, "hard fork") || strings.Contains(text, "pectra") ||
-		strings.Contains(text, "dencun") || strings.Contains(text, "eip-") ||
-		strings.Contains(text, "mainnet launch")
+	isMicroUpgrade := kw("halving") || kw("upgrade") ||
+		kw("hard fork") || kw("pectra") ||
+		kw("dencun") || stem("eip-") ||
+		kw("mainnet launch")
 
-	isExchangeAction := strings.Contains(text, "delist") || strings.Contains(text, "delisting") ||
-		strings.Contains(text, "trading halted") || strings.Contains(text, "suspends withdrawal") ||
-		strings.Contains(text, "maintenance outage") || strings.Contains(text, "new listing")
+	isExchangeAction := kw("delist") || kw("delisting") ||
+		kw("trading halted") || kw("suspends withdrawal") ||
+		kw("maintenance outage") || kw("new listing")
 
-	isWhale := strings.Contains(text, "whale") || strings.Contains(text, "transferred to exchange") ||
-		strings.Contains(text, "dormant wallet") || strings.Contains(text, "large deposit")
+	isWhale := kw("whale") || kw("transferred to exchange") ||
+		kw("dormant wallet") || kw("large deposit")
 
-	isFedMonetary := strings.Contains(text, "fed ") || strings.Contains(text, "fomc") ||
-		strings.Contains(text, "powell") || strings.Contains(text, "interest rate") ||
-		strings.Contains(text, "rate hike") || strings.Contains(text, "rate cut") ||
-		strings.Contains(text, "central bank")
+	isFedMonetary := kw("fed ") || kw("fomc") ||
+		kw("powell") || kw("interest rate") ||
+		kw("rate hike") || kw("rate cut") ||
+		kw("central bank")
 
-	isInflation := strings.Contains(text, "cpi") || strings.Contains(text, "inflation") ||
-		strings.Contains(text, "ppi") || strings.Contains(text, "pce")
+	isInflation := kw("cpi") || kw("inflation") ||
+		kw("ppi") || kw("pce")
 
-	isRegulation := strings.Contains(text, "sec ") || strings.Contains(text, "cftc") ||
-		strings.Contains(text, "etf approval") || strings.Contains(text, "etf approved") ||
-		strings.Contains(text, "lawsuit") || strings.Contains(text, "wells notice") ||
-		strings.Contains(text, "subpoena") || strings.Contains(text, "gensler") ||
-		strings.Contains(text, "treasury")
+	isRegulation := kw("sec ") || kw("cftc") ||
+		kw("etf approval") || kw("etf approved") ||
+		kw("lawsuit") || kw("wells notice") ||
+		kw("subpoena") || kw("gensler") ||
+		kw("treasury")
 
 	// 3. Scope & Category Routing
 	if isStableDepeg {
@@ -263,7 +301,7 @@ func (p *NewsPipeline) Analyze(title, summary, source, url string, eventTime tim
 		impact = ImpactUrgentHigh
 		urgency = 0.85
 		confidence = 0.88
-		if strings.Contains(text, "delist") || strings.Contains(text, "halted") || strings.Contains(text, "suspend") {
+		if kw("delist") || kw("halted") || kw("suspend") {
 			sentiment = -0.75
 		} else {
 			sentiment = +0.60
@@ -280,7 +318,7 @@ func (p *NewsPipeline) Analyze(title, summary, source, url string, eventTime tim
 		category = CatWhaleAlert
 		impact = ImpactUrgentMedium
 		urgency = 0.70
-		if strings.Contains(text, "to exchange") || strings.Contains(text, "deposit") {
+		if kw("to exchange") || kw("deposit") {
 			sentiment = -0.55 // Selling pressure
 		} else {
 			sentiment = +0.50 // Outflow / accumulation
@@ -291,9 +329,9 @@ func (p *NewsPipeline) Analyze(title, summary, source, url string, eventTime tim
 		impact = ImpactUrgentHigh
 		urgency = 0.90
 		confidence = 0.90
-		if strings.Contains(text, "cut") || strings.Contains(text, "dovish") || strings.Contains(text, "ease") {
+		if kw("cut") || kw("dovish") || kw("ease") {
 			sentiment = +0.80
-		} else if strings.Contains(text, "hike") || strings.Contains(text, "hawkish") {
+		} else if kw("hike") || kw("hawkish") {
 			sentiment = -0.80
 		}
 	} else if isInflation {
@@ -302,9 +340,9 @@ func (p *NewsPipeline) Analyze(title, summary, source, url string, eventTime tim
 		impact = ImpactUrgentHigh
 		urgency = 0.88
 		confidence = 0.88
-		if strings.Contains(text, "cool") || strings.Contains(text, "lower") || strings.Contains(text, "fall") || strings.Contains(text, "disinflation") {
+		if kw("cool") || kw("lower") || kw("fall") || stem("disinflation") {
 			sentiment = +0.75
-		} else if strings.Contains(text, "hot") || strings.Contains(text, "rise") || strings.Contains(text, "surge") || strings.Contains(text, "higher") {
+		} else if kw("hot") || kw("rise") || kw("surge") || kw("higher") {
 			sentiment = -0.75
 		}
 	} else if isRegulation {
@@ -313,9 +351,9 @@ func (p *NewsPipeline) Analyze(title, summary, source, url string, eventTime tim
 		impact = ImpactUrgentHigh
 		urgency = 0.85
 		confidence = 0.85
-		if strings.Contains(text, "approved") || strings.Contains(text, "approval") || strings.Contains(text, "dismissed") || strings.Contains(text, "wins") {
+		if kw("approved") || kw("approval") || kw("dismissed") || kw("wins") {
 			sentiment = +0.85
-		} else if strings.Contains(text, "sues") || strings.Contains(text, "subpoena") || strings.Contains(text, "wells notice") || strings.Contains(text, "ban") {
+		} else if kw("sues") || kw("subpoena") || kw("wells notice") || kw("ban") {
 			sentiment = -0.80
 		}
 	} else {
@@ -325,14 +363,19 @@ func (p *NewsPipeline) Analyze(title, summary, source, url string, eventTime tim
 		posCount := 0
 		negCount := 0
 		for _, w := range posWords {
-			if strings.Contains(text, w) {
+			if kw(w) || (w == "liquidat" && stem(w)) {
 				posCount++
 			}
 		}
 		for _, w := range negWords {
-			if strings.Contains(text, w) {
+			if kw(w) || (w == "liquidat" && stem(w)) {
 				negCount++
 			}
+		}
+		cryptoRelevant := len(affectedSymbols) > 0 || hasBTC || hasETH || hasSOL || kw("crypto") || kw("cryptocurrency") ||
+			kw("stablecoin") || kw("token") || kw("blockchain") || kw("defi") || kw("altcoin")
+		if !cryptoRelevant {
+			posCount, negCount = 0, 0 // generic tone of non-crypto headlines is noise, not signal
 		}
 		if posCount > negCount {
 			sentiment = math.Min(0.70, float64(posCount)*0.25)
@@ -342,7 +385,7 @@ func (p *NewsPipeline) Analyze(title, summary, source, url string, eventTime tim
 	}
 
 	// Negation Reversal Check
-	if strings.Contains(text, " not ") || strings.Contains(text, " false ") || strings.Contains(text, " fake ") || strings.Contains(text, " denied ") {
+	if kw(" not ") || kw(" false ") || kw(" fake ") || kw(" denied ") {
 		sentiment = -sentiment * 0.85
 	}
 
@@ -368,6 +411,23 @@ func (p *NewsPipeline) Analyze(title, summary, source, url string, eventTime tim
 // Evaluate computes the real-time aggregated sentiment scores, time-decay weights,
 // and risk defenses (bid kills, ask kills, spread expansions) as of `now`.
 func (p *NewsPipeline) Evaluate(now time.Time) NewsSentimentReport {
+	v := p.ver.Load()
+	p.repMu.Lock()
+	if p.repOK && p.repVer == v && !now.Before(p.repAt) && now.Sub(p.repAt) < newsEvalCacheTTL {
+		r := p.repCache
+		p.repMu.Unlock()
+		return r
+	}
+	p.repMu.Unlock()
+	r := p.evaluate(now)
+	p.repMu.Lock()
+	p.repCache, p.repAt, p.repVer, p.repOK = r, now, v, true
+	p.repMu.Unlock()
+	return r
+}
+
+// evaluate computes the time-decayed report. The returned maps are shared by cached callers: read only.
+func (p *NewsPipeline) evaluate(now time.Time) NewsSentimentReport {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
@@ -379,6 +439,10 @@ func (p *NewsPipeline) Evaluate(now time.Time) NewsSentimentReport {
 		SpreadMultipliers: make(map[string]float64),
 		ActiveAlerts:      make([]NewsItem, 0, 16),
 		LastUpdated:       p.lastSync,
+		FeedsOK:           p.feedsOK,
+		FeedsFailed:       p.feedsFail,
+		LastSyncItems:     p.syncItems,
+		LastSync:          p.lastSync,
 	}
 
 	macroWeightSum := 0.0
@@ -501,19 +565,26 @@ func (p *NewsPipeline) GetRecentNews(limit int) []NewsItem {
 
 // Start launches a periodic background loop for syncing and cache hygiene.
 func (p *NewsPipeline) Start(ctx context.Context) {
-	ticker := time.NewTicker(3 * time.Minute)
+	subCtx, cancel := context.WithCancel(ctx)
+	p.mu.Lock()
+	p.cancel = cancel
+	p.mu.Unlock()
+
+	p.wg.Add(1)
 	go func() {
+		defer p.wg.Done()
+		ticker := time.NewTicker(3 * time.Minute)
 		defer ticker.Stop()
 		// Initial sync on startup to ingest latest live headlines
-		p.Sync(ctx)
+		p.Sync(subCtx)
 		for {
 			select {
-			case <-ctx.Done():
+			case <-subCtx.Done():
 				return
 			case <-p.stopCh:
 				return
 			case <-ticker.C:
-				p.Sync(ctx)
+				p.Sync(subCtx)
 			}
 		}
 	}()
@@ -526,6 +597,13 @@ func (p *NewsPipeline) Stop() {
 	default:
 		close(p.stopCh)
 	}
+	p.mu.RLock()
+	cancel := p.cancel
+	p.mu.RUnlock()
+	if cancel != nil {
+		cancel()
+	}
+	p.wg.Wait()
 }
 
 type rssItem struct {
@@ -554,40 +632,66 @@ func (p *NewsPipeline) Sync(ctx context.Context) {
 		}
 		urls = append(urls, p.syncURL)
 	} else {
-		// Autonomous public feeds (free, live, no API key required)
-		urls = append(urls, "https://cointelegraph.com/rss")
+		// Autonomous public feeds (free, live, no API key required):
+		// micro (crypto venues/protocols) and macro/regulatory (Fed, SEC).
+		urls = append(urls, DefaultNewsFeeds...)
 	}
 
+	ok, failed, items := 0, 0, 0
 	for _, targetURL := range urls {
-		p.fetchAndIngestFeed(ctx, targetURL)
+		n, err := p.fetchAndIngestFeed(ctx, targetURL)
+		if err != nil {
+			failed++
+			continue
+		}
+		ok++
+		items += n
 	}
 
 	p.mu.Lock()
-	p.lastSync = time.Now().UTC()
+	p.ver.Add(1)
+	if ok > 0 { // a sync where every feed failed must not look fresh
+		p.lastSync = time.Now().UTC()
+	}
+	p.feedsOK, p.feedsFail, p.syncItems = ok, failed, items
 	p.mu.Unlock()
 }
 
-func (p *NewsPipeline) fetchAndIngestFeed(ctx context.Context, targetURL string) {
+// DefaultNewsFeeds are free public feeds that need no API key: crypto micro news
+// (Cointelegraph, Decrypt) and macro/regulatory releases (Federal Reserve, SEC).
+var DefaultNewsFeeds = []string{
+	"https://cointelegraph.com/rss",
+	"https://decrypt.co/feed",
+	"https://www.federalreserve.gov/feeds/press_all.xml",
+	"https://www.sec.gov/news/pressreleases.rss",
+}
+
+// fetchAndIngestFeed downloads one JSON or RSS feed and ingests its headlines.
+// It returns the number of headlines parsed, or an error if the feed was unusable.
+func (p *NewsPipeline) fetchAndIngestFeed(ctx context.Context, targetURL string) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return
+		return 0, err
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; PiQuant-NewsOracle/1.0)")
 	req.Header.Set("Accept", "application/xml, text/xml, application/json, */*")
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return
+		return 0, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return
+		return 0, fmt.Errorf("%s: HTTP %d", targetURL, resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024)) // 1MB safety cap
-	if err != nil || len(body) == 0 {
-		return
+	if err != nil {
+		return 0, err
+	}
+	if len(body) == 0 {
+		return 0, fmt.Errorf("%s: empty body", targetURL)
 	}
 
 	trimmed := strings.TrimSpace(string(body))
@@ -600,35 +704,51 @@ func (p *NewsPipeline) fetchAndIngestFeed(ctx context.Context, targetURL string)
 			URL       string `json:"url"`
 			Timestamp string `json:"timestamp"`
 		}
-		if err := json.Unmarshal(body, &rawItems); err == nil {
-			for _, raw := range rawItems {
-				t, err := time.Parse(time.RFC3339, raw.Timestamp)
-				if err != nil {
-					t = time.Now().UTC()
-				}
-				p.IngestRawHeadline(raw.Title, raw.Summary, raw.Source, raw.URL, t)
-			}
+		if err := json.Unmarshal(body, &rawItems); err != nil {
+			return 0, fmt.Errorf("%s: %w", targetURL, err)
 		}
-		return
+		ingested := 0
+		for _, raw := range rawItems {
+			t, err := time.Parse(time.RFC3339, raw.Timestamp)
+			if err != nil {
+				continue
+			}
+			p.IngestRawHeadline(raw.Title, raw.Summary, raw.Source, raw.URL, t)
+			ingested++
+		}
+		return ingested, nil
 	}
 
 	// RSS/XML feed
 	var doc rssDocument
-	if err := xml.Unmarshal(body, &doc); err == nil && len(doc.Channel.Items) > 0 {
-		sourceName := doc.Channel.Title
-		if sourceName == "" {
-			sourceName = "CoinTelegraph RSS"
-		}
-		for _, it := range doc.Channel.Items {
-			cleanSummary := stripHTMLTags(it.Description)
-			pubT := parsePubDate(it.PubDate)
-			p.IngestRawHeadline(it.Title, cleanSummary, sourceName, it.Link, pubT)
-		}
+	if err := xml.Unmarshal(body, &doc); err != nil {
+		return 0, fmt.Errorf("%s: %w", targetURL, err)
 	}
+	if len(doc.Channel.Items) == 0 {
+		return 0, fmt.Errorf("%s: no items", targetURL)
+	}
+	sourceName := doc.Channel.Title
+	if sourceName == "" {
+		sourceName = req.URL.Hostname()
+	}
+	ingested := 0
+	for _, it := range doc.Channel.Items {
+		pubT := parsePubDate(it.PubDate)
+		if pubT.IsZero() {
+			continue
+		}
+		cleanSummary := stripHTMLTags(it.Description)
+		p.IngestRawHeadline(it.Title, cleanSummary, sourceName, it.Link, pubT)
+		ingested++
+	}
+	return ingested, nil
 }
 
 func parsePubDate(s string) time.Time {
 	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}
+	}
 	formats := []string{
 		time.RFC1123Z,
 		time.RFC1123,
@@ -642,7 +762,7 @@ func parsePubDate(s string) time.Time {
 			return t
 		}
 	}
-	return time.Now().UTC()
+	return time.Time{}
 }
 
 func stripHTMLTags(s string) string {
@@ -668,6 +788,36 @@ func stripHTMLTags(s string) string {
 	return strings.TrimSpace(clean)
 }
 
+func writeCacheAtomic(cacheFile string, data []byte) error {
+	dir := filepath.Dir(cacheFile)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, filepath.Base(cacheFile)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, cacheFile); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 func (p *NewsPipeline) saveCacheLocked() error {
 	if p.cacheFile == "" {
 		return nil
@@ -676,13 +826,18 @@ func (p *NewsPipeline) saveCacheLocked() error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(p.cacheFile)
-	_ = os.MkdirAll(dir, 0o755)
-	tmpPath := p.cacheFile + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
+	return writeCacheAtomic(p.cacheFile, data)
+}
+
+func (p *NewsPipeline) saveCacheUnlocked(items []NewsItem, cacheFile string) error {
+	if cacheFile == "" {
+		return nil
+	}
+	data, err := json.MarshalIndent(items, "", "  ")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, p.cacheFile)
+	return writeCacheAtomic(cacheFile, data)
 }
 
 func (p *NewsPipeline) loadCache() error {
@@ -697,9 +852,14 @@ func (p *NewsPipeline) loadCache() error {
 	if err := json.Unmarshal(data, &cached); err != nil {
 		return err
 	}
+	var lastSync time.Time
+	if info, statErr := os.Stat(p.cacheFile); statErr == nil {
+		lastSync = info.ModTime().UTC()
+	}
 	p.mu.Lock()
+	p.ver.Add(1)
 	p.items = cached
-	p.lastSync = time.Now().UTC()
+	p.lastSync = lastSync
 	p.mu.Unlock()
 	return nil
 }
@@ -720,7 +880,9 @@ func sanitizeID(s string) string {
 	return sb.String()
 }
 
-// getEmbeddedFallbackNews returns a deterministic, verified historical & baseline
+// getEmbeddedFallbackNews returns illustrative sample headlines for tests and demos only;
+// they are NOT real news and must never be loaded into a live pipeline.
+// Former description: deterministic, verified historical & baseline
 // news distribution covering both Macro (monetary policy, inflation, regulation) and
 // Micro (halving, protocol upgrades, delistings, bridge exploits) events.
 func getEmbeddedFallbackNews() []NewsItem {
@@ -781,4 +943,36 @@ func getEmbeddedFallbackNews() []NewsItem {
 			ConfidenceScore: 0.85,
 		},
 	}
+}
+
+// normalizeWords lowercases text and collapses every run of non-alphanumeric characters
+// into one space, padded with spaces at both ends for whole-word matching.
+func normalizeWords(text string) string {
+	var b strings.Builder
+	b.Grow(len(text) + 2)
+	b.WriteByte(' ')
+	space := true
+	for _, r := range strings.ToLower(text) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+			space = false
+		} else if !space {
+			b.WriteByte(' ')
+			space = true
+		}
+	}
+	if !space {
+		b.WriteByte(' ')
+	}
+	return b.String()
+}
+
+// containsWord reports whether term (a word or phrase, punctuation ignored) occurs in
+// normalized text on word boundaries.
+func containsWord(norm, term string) bool {
+	t := strings.TrimSpace(normalizeWords(term))
+	if t == "" {
+		return false
+	}
+	return strings.Contains(norm, " "+t+" ")
 }

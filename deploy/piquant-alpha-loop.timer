@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the PiQuant alpha loop every 2 hours
+Documentation=https://github.com/everett6/piquant-live/blob/main/docs/ALPHA_LOOP.md
+
+[Timer]
+OnCalendar=*-*-* 00/2:15:00
+RandomizedDelaySec=60
+Unit=piquant-alpha-loop.service
+
+[Install]
+WantedBy=timers.target

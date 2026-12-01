@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,42 +29,65 @@ import (
 
 // DryRunConfig configures the 14-day autonomous paper money dry run.
 type DryRunConfig struct {
-	InitialCapital  float64       // Initial paper money in USDT (default: 100,000.00)
-	TargetDuration  time.Duration // Target autonomous duration (default: 14 * 24 * time.Hour = 336h)
-	Symbols         []string      // Instruments traded (default: BTCUSDT, ETHUSDT)
-	MaxDrawdownPct  float64       // Max allowable drawdown % before circuit breaker halts (default: 2.0%)
-	MakerFeeBps     float64       // Maker fee/rebate in bps (default: 0.0)
-	TakerFeeBps     float64       // Taker fee in bps (default: 4.0)
-	KylesLambda     float64       // Slippage coefficient on taker orders (bps per unit volume, default: 0.25)
-	StateFile       string        // Path to checkpoint state (default: data/paper/dryrun_state.json)
-	JournalFile     string        // Path to trade journal (default: data/paper/dryrun_journal.jsonl)
-	CheckpointFreq  time.Duration // Interval to save state (default: 5 * time.Second)
-	OrderLatency     time.Duration // Feed + order placement latency before maker order is active (default: 50ms)
-	EnableAllModels   bool          // Re-enable models disabled by ablation gate in the ensemble (default: false)
-	ExtendOnShutdown  bool          // Automatically extend target end time by offline duration upon shutdown/power-cycle recovery (default: true)
-	FlattenOnShutdown bool          // Automatically liquidate all open positions to cash at current mark price on shutdown (default: true)
-	WindowPreset      string        // Window preset: "7d" (last week), "30d" (last month), "14d" (2 weeks)
-	BaseLeverage      float64       // Nominal base leverage multiplier (default: 2.5x)
-	MaxLeverage       float64       // Maximum allowable leverage ceiling (default: 5.0x)
-	EnableMacroShield bool          // Zero-cost macro calendar event shield (default: true)
-	MacroSyncURL      string        // Optional custom URL for macro calendar sync (default: ForexFactory free feed)
-	EnableNewsPipeline bool         // Macro and micro news intelligence pipeline with time-decay & exploit defense (default: true)
-	NewsSyncURL        string       // Optional custom URL for news feed ingestion
-	DataDir           string        // Root data directory (default: "data")
-	TargetProfitBps   float64       // Net target profit margin per swing in bps (default: 25.0 bps = 0.25%)
-	EntryOffsetBps    float64       // Minimum maker entry distance from mid in bps (default: 12.5 bps = 0.125%)
-	StopLossBps       float64       // Structural invalidation stop loss in bps (default: 75.0 bps = 0.75%)
-	CleanReset        bool          // Reset cumulative historical win/loss stats on start
-	EnableTaker       bool          // Opt-in to tactical taker executions on high-conviction momentum (default: false)
-	MonthlyGainCapPct float64       // Soft ceiling for monthly profit target; triggers capital preservation when reached (default: 15.0%)
-	SpotOnly          bool          // Spot-only cash account mode: disable naked shorting, long inventory only (default: false)
-	TaxRatePct        float64       // Estimated income/capital gains tax rate percentage (default: 35.0% for US/CA)
-	ZeroFeeMaker      bool          // Zero-fee tier on major pairs (e.g. Binance.US BTC/USD, BTC/USDT, BTC/USDC)
-	ClipFraction      float64       // Fraction of max symbol allocation per quote clip (default: 0.45 = 45%)
-	BuyThreshold      float64       // Directional conviction entry threshold (default: 0.65; dynamic up to 0.72 on thin bids)
-	SellThreshold     float64       // Directional conviction short entry threshold (default: 0.35; dynamic down to 0.28 on heavy bids)
-	Debug             bool          // Enable verbose real-time MFT decision matrix logging (default: false)
+	InitialCapital         float64       // Initial paper money in USDT (default: 100,000.00)
+	TargetDuration         time.Duration // Target autonomous duration (default: 14 * 24 * time.Hour = 336h)
+	TargetDurationExplicit bool          // Preserve TargetDuration instead of deriving it from WindowPreset
+	Symbols                []string      // Instruments traded (default: BTCUSDT, ETHUSDT)
+	MaxDrawdownPct         float64       // Max allowable drawdown % before circuit breaker halts (default: 2.0%)
+	MakerFeeBps            float64       // Maker fee/rebate in bps (default: 0.0)
+	TakerFeeBps            float64       // Taker fee in bps (default: 4.0)
+	KylesLambda            float64       // Slippage coefficient on taker orders (bps per unit volume, default: 0.25)
+	StateFile              string        // Path to checkpoint state (default: data/paper/dryrun_state.json)
+	JournalFile            string        // Path to trade journal (default: data/paper/dryrun_journal.jsonl)
+	AuditPath              string        // Append trade-audit snapshots here; empty = off (see DefaultAuditPath)
+	CheckpointFreq         time.Duration // Interval to save state (default: 5 * time.Second)
+	OrderLatency           time.Duration // Feed + order placement latency before maker order is active (default: 50ms)
+	EnableAllModels        bool          // Re-enable models disabled by ablation gate in the ensemble (default: false)
+	ExtendOnShutdown       bool          // Automatically extend target end time by offline duration upon shutdown/power-cycle recovery (default: true)
+	FlattenOnShutdown      bool          // Automatically liquidate all open positions to cash at current mark price on shutdown (default: true)
+	WindowPreset           string        // Window preset: "7d" (last week), "30d" (last month), "14d" (2 weeks)
+	BaseLeverage           float64       // Nominal base leverage multiplier (default: 1.0x)
+	MaxLeverage            float64       // Maximum allowable leverage ceiling (default: 2.0x)
+	PinBaseLeverage        bool          // Operator set the value explicitly: hot-reloaded params must not change it
+	PinMaxLeverage         bool
+	PinClipFraction        bool
+	EnableMacroShield      bool               // Zero-cost macro calendar event shield (default: true)
+	MacroSyncURL           string             // Optional custom URL for macro calendar sync (default: ForexFactory free feed)
+	EnableNewsPipeline     bool               // Macro and micro news intelligence pipeline with time-decay & exploit defense (default: true)
+	NewsSyncURL            string             // Optional custom URL for news feed ingestion
+	DataDir                string             // Root data directory (default: "data")
+	TargetProfitBps        float64            // Net target profit margin per swing in bps (default: 25.0 bps = 0.25%)
+	EntryOffsetBps         float64            // Minimum maker entry distance from mid in bps (default: 12.5 bps = 0.125%)
+	StopLossBps            float64            // Structural invalidation stop loss in bps (default: 75.0 bps = 0.75%)
+	CleanReset             bool               // Reset cumulative historical win/loss stats on start
+	EnableTaker            bool               // Opt-in to tactical taker executions on high-conviction momentum (default: false)
+	MonthlyGainCapPct      float64            // Soft ceiling for monthly profit target; triggers capital preservation when reached (default: 15.0%)
+	SpotOnly               bool               // Spot-only cash account mode: disable naked shorting, long inventory only (default: false)
+	TaxRatePct             float64            // Estimated income/capital gains tax rate percentage (default: 35.0% for US/CA)
+	ZeroFeeMaker           bool               // Zero-fee tier on major pairs (e.g. Binance.US BTC/USD, BTC/USDT, BTC/USDC)
+	ClipFraction           float64            // Fraction of max symbol allocation per quote clip (default: 0.45 = 45%)
+	BuyThreshold           float64            // Directional conviction entry threshold (default: 0.65; dynamic up to 0.72 on thin bids)
+	SellThreshold          float64            // Directional conviction short entry threshold (default: 0.35; dynamic down to 0.28 on heavy bids)
+	Debug                  bool               // Enable verbose real-time MFT decision matrix logging (default: false)
+	TickSizes              map[string]float64 // Per-symbol venue price tick overrides (e.g. Binance.US BTCUSDT = 0.01)
+	TargetFloorFrac        float64            // Take-profit decays to this fraction of the target, never lower (default: 0.80)
+	MaxHoldMinutes         float64            // Time stop: exit a losing position held longer than this (default: 45; <0 disables)
+	ContractSizes          map[string]float64 // Futures contract size per symbol (e.g. BTC nano = 0.01); empty = spot lots
+	VPINBucketUSDK         map[string]float64 // Per-symbol-prefix VPIN bucket in $k (venue-dependent); empty = vpinBucketUSDK
+	FundingBpsPerHour      float64            // Futures funding cost charged on open notional per hour (default: 0)
+	MonthlyTargetPct       float64            // Goal controller monthly return target in % (reporting only, never sizes; default: 0)
+	TargetWinRatePct       float64            // Goal controller win-rate target in % (default: 60)
+	// ExpectancyBreakerMinTrades > 0 stops new entries (exits still run) once at least this many round trips
+	// have closed and the upper 95% bound of mean net bps per trade is below zero. 0 disables it.
+	ExpectancyBreakerMinTrades int
+	// MFTEntriesOff stops all new medium-frequency entries (exits still run); the trend core ledger is unaffected.
+	MFTEntriesOff      bool
+	DisableCloudParams bool // Ignore optimal_params.json hot-reloads (cloud/backtest-tuned overrides)
 }
+
+// DefaultSymbols is the one default symbol list, shared by the command line, the engine and the feeds.
+// BTC is the USDC pair, the one the deployed dry run has used since c35e739.
+func DefaultSymbols() []string { return []string{"BTCUSDC", "ETHUSDT"} }
 
 // DefaultDryRunConfig returns standard institutional configuration for the 2-week run.
 func DefaultDryRunConfig(dataDir string) DryRunConfig {
@@ -71,55 +96,60 @@ func DefaultDryRunConfig(dataDir string) DryRunConfig {
 	}
 	paperDir := filepath.Join(dataDir, "paper")
 	return DryRunConfig{
-		InitialCapital:    200.00,
-		TargetDuration:    14 * 24 * time.Hour,
-		Symbols:           []string{"BTCUSDT", "ETHUSDT"},
-		MaxDrawdownPct:    2.0,
-		MakerFeeBps:       1.5, // Realistic Binance Spot/Futures retail maker fee (1.5 bps = 0.015% cost per fill)
-		TakerFeeBps:       4.0,
-		KylesLambda:       0.25,
-		StateFile:         filepath.Join(paperDir, "dryrun_state.json"),
-		JournalFile:       filepath.Join(paperDir, "dryrun_journal.jsonl"),
-		CheckpointFreq:    5 * time.Second,
-		OrderLatency:      120 * time.Millisecond, // Realistic US-to-Tokyo exchange fiber latency (120ms)
-		ExtendOnShutdown:  true,
-		FlattenOnShutdown: true,
-		BaseLeverage:      2.5,
-		MaxLeverage:       3.5,
+		InitialCapital:     200.00,
+		TargetDuration:     14 * 24 * time.Hour,
+		Symbols:            DefaultSymbols(),
+		MaxDrawdownPct:     2.0,
+		MakerFeeBps:        1.5, // Realistic Binance Spot/Futures retail maker fee (1.5 bps = 0.015% cost per fill)
+		TakerFeeBps:        4.0,
+		KylesLambda:        0.25,
+		StateFile:          filepath.Join(paperDir, "dryrun_state.json"),
+		JournalFile:        filepath.Join(paperDir, "dryrun_journal.jsonl"),
+		CheckpointFreq:     5 * time.Second,
+		OrderLatency:       120 * time.Millisecond, // Realistic US-to-Tokyo exchange fiber latency (120ms)
+		ExtendOnShutdown:   true,
+		FlattenOnShutdown:  true,
+		BaseLeverage:       1.0,
+		MaxLeverage:        2.0,
 		EnableMacroShield:  true,
 		EnableNewsPipeline: true,
 		DataDir:            dataDir,
-		TargetProfitBps:   50.0, // Quant hedge fund swing target (>= 50 bps per swing, completely eliminating fee drag)
-		EntryOffsetBps:    2.5,  // Patient maker entry at inside touch/queue level
-		StopLossBps:       60.0, // Structural stop-loss protecting against crashes
-		MonthlyGainCapPct: 15.0, // Hard ceiling for monthly profit target (preserves banked gains)
-		SpotOnly:          false,
-		TaxRatePct:        35.0, // Default 35% estimated tax reserve for US/CA
-		ZeroFeeMaker:      false, // Default standard maker fee (1.5 bps); opt-in to zero-fee BTC maker via --zero-fee-btc
-		ClipFraction:      0.45,  // 45% clip sizing for small spot cash accounts ($50-$75 per clip on $200 capital)
-		BuyThreshold:      0.65,  // Directional entry threshold (dynamic up to 0.72 on thin bids)
-		SellThreshold:     0.35,  // Short entry threshold (dynamic down to 0.28 on heavy bids)
-		CleanReset:        false,
-		EnableTaker:       false,
-		Debug:             false,
+		TargetProfitBps:    50.0, // Quant hedge fund swing target (>= 50 bps per swing, completely eliminating fee drag)
+		EntryOffsetBps:     2.5,  // Patient maker entry at inside touch/queue level
+		StopLossBps:        60.0, // Structural stop-loss protecting against crashes
+		MonthlyGainCapPct:  15.0, // Hard ceiling for monthly profit target (preserves banked gains)
+		SpotOnly:           false,
+		TaxRatePct:         35.0,  // Default 35% estimated tax reserve for US/CA
+		ZeroFeeMaker:       false, // Default standard maker fee (1.5 bps); opt-in to zero-fee BTC maker via --zero-fee-btc
+		ClipFraction:       0.45,  // 45% clip sizing for small spot cash accounts ($50-$75 per clip on $200 capital)
+		BuyThreshold:       0.65,  // Directional entry threshold (dynamic up to 0.72 on thin bids)
+		SellThreshold:      0.35,  // Short entry threshold (dynamic down to 0.28 on heavy bids)
+		CleanReset:         false,
+		EnableTaker:        false,
+		Debug:              false,
+		TargetFloorFrac:    0.80,
+		MonthlyTargetPct:   0,
+		TargetWinRatePct:   60.0,
+		MaxHoldMinutes:     45,
 	}
 }
 
 // Position tracks an individual symbol's inventory and execution metrics.
 type Position struct {
 	Symbol          string  `json:"symbol"`
-	Size            float64 `json:"size"`                        // Quantity (positive: long, negative: short)
-	AvgEntryPrice   float64 `json:"avg_entry_price"`             // Volume-weighted entry price
-	MarkPrice       float64 `json:"mark_price"`                  // Latest mid price
-	UnrealizedPnL   float64 `json:"unrealized_pnl"`              // Mark-to-market PnL
-	RealizedPnL     float64 `json:"realized_pnl"`                // Cumulative realized PnL
-	TotalTrades     int64   `json:"total_trades"`                // Total completed fills
-	MakerTrades     int64   `json:"maker_trades"`                // Maker fills
-	TakerTrades     int64   `json:"taker_trades"`                // Taker fills
-	TotalVolumeUSDT float64 `json:"total_volume_usdt"`           // Cumulative traded notional
-	PeakPrice       float64 `json:"peak_price,omitempty"`         // Peak favorable price achieved during position lifecycle
-	TrailingStop    float64 `json:"trailing_stop,omitempty"`       // Dynamic locked-in trailing stop price
-	HoldingSec      float64 `json:"holding_sec,omitempty"`         // Current position holding duration in seconds
+	Size            float64 `json:"size"`                      // Quantity (positive: long, negative: short)
+	AvgEntryPrice   float64 `json:"avg_entry_price"`           // Volume-weighted entry price
+	MarkPrice       float64 `json:"mark_price"`                // Latest mid price
+	UnrealizedPnL   float64 `json:"unrealized_pnl"`            // Mark-to-market PnL
+	RealizedPnL     float64 `json:"realized_pnl"`              // Cumulative realized PnL
+	TotalTrades     int64   `json:"total_trades"`              // Total completed fills
+	MakerTrades     int64   `json:"maker_trades"`              // Maker fills
+	TakerTrades     int64   `json:"taker_trades"`              // Taker fills
+	TotalVolumeUSDT float64 `json:"total_volume_usdt"`         // Cumulative traded notional
+	PeakPrice       float64 `json:"peak_price,omitempty"`      // Peak favorable price achieved during position lifecycle
+	TrailingStop    float64 `json:"trailing_stop,omitempty"`   // Dynamic locked-in trailing stop price
+	HoldingSec      float64 `json:"holding_sec,omitempty"`     // Current position holding duration in seconds
+	EntryFeesUSDT   float64 `json:"entry_fees_usdt,omitempty"` // Fees/funding paid on the open inventory, charged to the round trip on close
 }
 
 // TradeRecord represents an individual executed paper trade for the journal.
@@ -137,6 +167,7 @@ type TradeRecord struct {
 	PnLRealized float64   `json:"pnl_realized"`
 	Strategy    string    `json:"strategy"`
 	DataSource  string    `json:"data_source"` // "live" or "fallback"
+	JournalSeq  uint64    `json:"journal_seq,omitempty"`
 }
 
 // ActiveMakerOrder tracks an active resting limit maker order in the paper book.
@@ -149,6 +180,7 @@ type ActiveMakerOrder struct {
 	ActiveAt        time.Time `json:"active_at"` // PlacedAt + OrderLatency
 	QueueAhead      float64   `json:"queue_ahead"`
 	Strategy        string    `json:"strategy"`
+	PendingFill     float64   `json:"pending_fill,omitempty"` // volume reached but short of a whole contract
 	EdgeBps         float64   `json:"edge_bps"`
 	FairValue       float64   `json:"fair_value,omitempty"`
 	TargetInventory float64   `json:"target_inventory,omitempty"`
@@ -157,50 +189,59 @@ type ActiveMakerOrder struct {
 
 // DryRunState is the checkpointable state of the 14-day paper trading engine.
 type DryRunState struct {
-	StartTime         time.Time            `json:"start_time"`
-	TargetEndTime     time.Time            `json:"target_end_time"`
-	LastCheckpoint    time.Time            `json:"last_checkpoint"`
-	InitialCapital    float64              `json:"initial_capital"`
-	Cash              float64              `json:"cash"`
-	Equity            float64              `json:"equity"`
-	PeakEquity        float64              `json:"peak_equity"`
-	RealizedPnL       float64              `json:"realized_pnl"`
-	UnrealizedPnL     float64              `json:"unrealized_pnl"`
-	TotalReturnPct    float64              `json:"total_return_pct"`
-	MaxDrawdownPct    float64              `json:"max_drawdown_pct"`
-	CircuitHalted     bool                 `json:"circuit_halted"`
-	CircuitHaltReason string               `json:"circuit_halt_reason"`
-	TotalTrades       int64                `json:"total_trades"`
-	WinningTrades     int64                `json:"winning_trades"`
-	LosingTrades      int64                `json:"losing_trades"`
-	WinRate           float64              `json:"win_rate"`
-	SharpeRatio       float64              `json:"sharpe_ratio"`
-	Positions         map[string]*Position `json:"positions"`
-	DailyReturns      []float64            `json:"daily_returns"`
-	DaysElapsed       int                  `json:"days_elapsed"`
-	TargetDays        int                  `json:"target_days"`              // Total days in target evaluation window (e.g. 7, 14, 30)
-	WindowPreset      string               `json:"window_preset"`            // "7d" (last week), "30d" (last month), "14d" (2 weeks)
-	HoursRemaining    float64              `json:"hours_remaining"`
-	DataSource             string               `json:"data_source"`              // "live" or "fallback"
-	FeedDownSeconds        float64              `json:"feed_down_seconds"`        // Cumulative duration market feed was disconnected
-	QuotingPaused          bool                 `json:"quoting_paused"`           // True when quoting/matching paused due to feed down
-	OfflineDowntimeSeconds float64              `json:"offline_downtime_seconds"` // Cumulative time system was shut down / offline
-	ShutdownCount          int                  `json:"shutdown_count"`           // Number of power-cycles/resumptions survived
-	LastResumeTime         time.Time                     `json:"last_resume_time"`         // Timestamp of latest recovery after shutdown
-	Leverage               DynamicLeverageState          `json:"leverage"`                 // Real-time automatic dynamic leverage and regime
-	Macro                  macro.MacroState              `json:"macro"`                    // Zero-cost macro calendar event shield telemetry
-	NewsSentiment          *macro.NewsSentimentReport    `json:"news_sentiment,omitempty"` // Macro/micro news intelligence & exploit defense
-	ActiveOrders           map[string][]ActiveMakerOrder `json:"active_orders,omitempty"`   // Currently resting maker limit orders in the book
-	ScalpingState          map[string]ScalpingRegimeState `json:"scalping_state,omitempty"` // Per-symbol scalping viability & regime
-	SelfAdaptation         SelfAdaptationState           `json:"self_adaptation"`          // Autonomous parameter backtesting & hot-reloading
-	Coinbase               *CoinbaseSignalState          `json:"coinbase_signal,omitempty"` // Real-time institutional lead-lag oracle
-	SpotOnly               bool                          `json:"spot_only"`                 // Cash-only spot account mode (no naked shorting)
-	TaxRatePct             float64                       `json:"tax_rate_pct"`              // Estimated income/capital gains tax rate (e.g. 35.0%)
-	EstimatedTaxUSDT       float64                       `json:"estimated_tax_usdt"`        // Cumulative estimated tax reserve
-	AfterTaxEquity         float64                       `json:"after_tax_equity"`          // Equity net of estimated tax reserve
-	AfterTaxReturnPct      float64                       `json:"after_tax_return_pct"`      // Post-tax return percentage
+	StartTime              time.Time                        `json:"start_time"`
+	TargetEndTime          time.Time                        `json:"target_end_time"`
+	LastCheckpoint         time.Time                        `json:"last_checkpoint"`
+	InitialCapital         float64                          `json:"initial_capital"`
+	Cash                   float64                          `json:"cash"`
+	Equity                 float64                          `json:"equity"`
+	PeakEquity             float64                          `json:"peak_equity"`
+	RealizedPnL            float64                          `json:"realized_pnl"`
+	UnrealizedPnL          float64                          `json:"unrealized_pnl"`
+	TotalReturnPct         float64                          `json:"total_return_pct"`
+	MaxDrawdownPct         float64                          `json:"max_drawdown_pct"`
+	CircuitHalted          bool                             `json:"circuit_halted"`
+	CircuitHaltReason      string                           `json:"circuit_halt_reason"`
+	TotalTrades            int64                            `json:"total_trades"`
+	WinningTrades          int64                            `json:"winning_trades"`
+	LosingTrades           int64                            `json:"losing_trades"`
+	WinRate                float64                          `json:"win_rate"`
+	SharpeRatio            float64                          `json:"sharpe_ratio"`
+	Positions              map[string]*Position             `json:"positions"`
+	DailyReturns           []float64                        `json:"daily_returns"`
+	DaysElapsed            int                              `json:"days_elapsed"`
+	TargetDays             int                              `json:"target_days"`   // Total days in target evaluation window (e.g. 7, 14, 30)
+	WindowPreset           string                           `json:"window_preset"` // "7d" (last week), "30d" (last month), "14d" (2 weeks)
+	HoursRemaining         float64                          `json:"hours_remaining"`
+	DataSource             string                           `json:"data_source"`                  // "live" or "fallback"
+	RejectedTicks          int64                            `json:"rejected_ticks"`               // Impossible prints dropped by the bad-tick guard
+	FeedDownSeconds        float64                          `json:"feed_down_seconds"`            // Cumulative duration market feed was disconnected
+	QuotingPaused          bool                             `json:"quoting_paused"`               // True when quoting/matching paused due to feed down
+	OfflineDowntimeSeconds float64                          `json:"offline_downtime_seconds"`     // Cumulative time system was shut down / offline
+	ShutdownCount          int                              `json:"shutdown_count"`               // Number of power-cycles/resumptions survived
+	LastResumeTime         time.Time                        `json:"last_resume_time"`             // Timestamp of latest recovery after shutdown
+	Leverage               DynamicLeverageState             `json:"leverage"`                     // Real-time automatic dynamic leverage and regime
+	Macro                  macro.MacroState                 `json:"macro"`                        // Zero-cost macro calendar event shield telemetry
+	NewsSentiment          *macro.NewsSentimentReport       `json:"news_sentiment,omitempty"`     // Macro/micro news intelligence & exploit defense
+	ActiveOrders           map[string][]ActiveMakerOrder    `json:"active_orders,omitempty"`      // Currently resting maker limit orders in the book
+	ScalpingState          map[string]ScalpingRegimeState   `json:"scalping_state,omitempty"`     // Per-symbol scalping viability & regime
+	SelfAdaptation         SelfAdaptationState              `json:"self_adaptation"`              // Autonomous parameter backtesting & hot-reloading
+	Coinbase               *CoinbaseSignalState             `json:"coinbase_signal,omitempty"`    // Real-time institutional lead-lag oracle
+	SpotOnly               bool                             `json:"spot_only"`                    // Cash-only spot account mode (no naked shorting)
+	TaxRatePct             float64                          `json:"tax_rate_pct"`                 // Estimated income/capital gains tax rate (e.g. 35.0%)
+	EstimatedTaxUSDT       float64                          `json:"estimated_tax_usdt"`           // Cumulative estimated tax reserve
+	AfterTaxEquity         float64                          `json:"after_tax_equity"`             // Equity net of estimated tax reserve
+	AfterTaxReturnPct      float64                          `json:"after_tax_return_pct"`         // Post-tax return percentage
 	QuantOrchestrator      *orchestrator.OrchestratorReport `json:"quant_orchestrator,omitempty"` // Latency-adaptive multi-strategy orchestration
-	MFTDiagnostics         map[string]MFTDiagnosticSnapshot `json:"mft_diagnostics,omitempty"` // Real-time MFT decision telemetry per symbol
+	Goal                   GoalState                        `json:"goal"`                         // Self-adjusting monthly-target controller
+	Expectancy             ExpectancyState                  `json:"expectancy"`                   // Net bps per trade by exit reason vs breakeven
+	TrendGate              *TrendGateState                  `json:"trend_gate,omitempty"`         // Daily SMA50 regime gating new MFT entries
+	ExpectancyBreakerOn    bool                             `json:"expectancy_breaker_on"`        // New entries stopped: negative edge confirmed
+	Latency                LatencySnapshot                  `json:"latency"`                      // Measured venue latency and chosen strategy regime
+	MFTDiagnostics         map[string]MFTDiagnosticSnapshot `json:"mft_diagnostics,omitempty"`    // Real-time MFT decision telemetry per symbol
+	LastJournalSeq         uint64                           `json:"last_journal_seq,omitempty"`
+	LastJournalTimestamp   time.Time                        `json:"last_journal_timestamp,omitempty"`
+	LastFundingAccrual     time.Time                        `json:"last_funding_accrual,omitempty"`
 }
 
 // MFTDiagnosticSnapshot captures a real-time observability snapshot of medium-frequency
@@ -240,12 +281,12 @@ type MFTDiagnosticSnapshot struct {
 
 // ScalpingRegimeState reports per-symbol scalping viability and mode (Scalp vs Patient Swing).
 type ScalpingRegimeState struct {
-	ScalpingEnabled bool    `json:"scalping_enabled"`
-	Regime          string  `json:"regime"` // "ACTIVE_SCALP", "PATIENT_SWING", "DISABLED_LEAK_GUARD"
-	Reason          string  `json:"reason"`
-	ConsecutiveLoss int     `json:"consecutive_losses"`
-	RollingWinRate  float64 `json:"rolling_win_rate"`
-	RollingPnlUSDT  float64 `json:"rolling_pnl_usdt"`
+	ScalpingEnabled  bool    `json:"scalping_enabled"`
+	Regime           string  `json:"regime"` // "ACTIVE_SCALP", "PATIENT_SWING", "DISABLED_LEAK_GUARD"
+	Reason           string  `json:"reason"`
+	ConsecutiveLoss  int     `json:"consecutive_losses"`
+	RollingWinRate   float64 `json:"rolling_win_rate"`
+	RollingPnlUSDT   float64 `json:"rolling_pnl_usdt"`
 	TargetInventory  float64 `json:"target_inventory"`
 	FairValue        float64 `json:"fair_value"`
 	MultiFactorScore float64 `json:"multi_factor_score,omitempty"`
@@ -263,6 +304,7 @@ type SelfAdaptationState struct {
 // 16-feature streaming extraction, VPIN toxicity, Kyle's Lambda, Hawkes intensity,
 // and MicrostructureCircuitBreaker so multi-asset price/depth scales never cross-contaminate.
 type SymbolMicrostructure struct {
+	bookBuf      marketdata.L2OrderBook // reusable book copy; only touched by the single market-event consumer
 	Symbol       string
 	CircuitBrk   *experiment.MicrostructureCircuitBreaker
 	VpinCalc     *common.VPINCalculator
@@ -278,30 +320,32 @@ type SymbolMicrostructure struct {
 	NumPrevAsks int
 	HasPrevBook bool
 
-	PrevMid     float64
-	Ofi1s       float64
-	Ofi5s       float64
-	Ofi30s      float64
-	Mlofi1s     float64
-	Mlofi5s     float64
-	Ret1sBps    float64
-	Ret5sBps    float64
-	VolVarBps      float64
-	TradeBuy5s     float64
-	TradeSell5s    float64
+	PrevMid          float64
+	Ofi1s            float64
+	Ofi5s            float64
+	Ofi30s           float64
+	Mlofi1s          float64
+	Mlofi5s          float64
+	Ret1sBps         float64
+	Ret5sBps         float64
+	VolVarBps        float64
+	TradeBuy5s       float64
+	TradeSell5s      float64
 	TradeRate1s      float64
 	InventorySince   time.Time
 	BidCooldownUntil time.Time
 	AskCooldownUntil time.Time
 
 	// Multi-Horizon Quant Hedge Fund Alpha Tracking
-	MidHistory []MidPricePoint
-	Ret1mBps   float64
-	Ret5mBps   float64
-	Ret15mBps  float64
-	AtrBps     float64
-	OBI        float64 // Order book depth imbalance: (bid5 - ask5) / (bid5 + ask5)
-	Conviction float64 // Quant directional conviction score in [0.0, 1.0]
+	MidHistory         []MidPricePoint
+	MidRange           alpha.RangeWindow // high/low of MidHistory
+	Ret1mBps           float64
+	Ret5mBps           float64
+	Ret15mBps          float64
+	AtrBps             float64
+	OBI                float64 // Order book depth imbalance: (bid5 - ask5) / (bid5 + ask5)
+	Conviction         float64 // Quant directional conviction score in [0.0, 1.0]
+	ConvictionOverride float64 // Optional test-only fixed conviction override in (0.0, 1.0)
 
 	// Delta-Neutral Funding Carry Tracker
 	FundingTracker *common.FundingCarryTracker
@@ -323,6 +367,8 @@ type SymbolMicrostructure struct {
 	ScalpingDisabled       bool
 	ScalpingDisabledReason string
 	ConsecutiveLosses      int
+	LastCloseAt            time.Time // Time of the last round-trip close (drives loss-streak cooldown)
+	LastMid                float64   // Latest mid price (benchmark / goal controller)
 	RecentPnlWindow        []float64
 
 	// Medium-Frequency Trading (MFT) Kalman Trend & Multi-Horizon Momentum Tracker
@@ -344,7 +390,7 @@ func newSymbolMicrostructure(symbol string, kylesLambda float64) *SymbolMicrostr
 	return &SymbolMicrostructure{
 		Symbol:          symbol,
 		CircuitBrk:      experiment.NewMicrostructureCircuitBreaker(1.0),
-		VpinCalc:        common.NewVPINCalculator(25.0, 50), // $25k notional volume buckets
+		VpinCalc:        common.NewVPINCalculator(vpinBucketUSDK, 50), // notional buckets in $k (see vpinNotionalK)
 		KyleEst:         common.NewKylesLambdaEstimator(0.05, kylesLambda),
 		HawkesEst:       common.NewOnlineHawkesEstimator(5.0, 12.0, 20.0),
 		AdaHedge:        common.NewAdaHedgeEnsemble(7, 0.985),
@@ -406,12 +452,21 @@ type AutonomousRecalibrator func(ctx context.Context, symbol string, currentCapi
 
 // DryRunEngine orchestrates the 14-day autonomous dry run.
 type DryRunEngine struct {
-	cfg       DryRunConfig
-	ring      *engine.SPSCRing
-	stream    *MarketStreamIngestor
-	journal   *os.File
-	journalCh chan []byte
-	journalWg sync.WaitGroup
+	tickFilters      map[string]*tickFilter // bad-print guard per symbol (guarded by mu)
+	cfg              DryRunConfig
+	ring             *engine.SPSCRing
+	stream           MarketFeed
+	journal          *os.File
+	journalCh        chan []byte
+	journalWg        sync.WaitGroup
+	journalSyncCount atomic.Int64
+	journalDropped   atomic.Int64
+
+	// Trade audit export (audit_export.go)
+	auditStart  time.Time
+	riskState   atomic.Int32 // last riskSafeguard state; the safeguard itself has no lock
+	fatalErrors atomic.Int64
+	lastFatal   atomic.Pointer[string]
 
 	mu    sync.RWMutex
 	state DryRunState
@@ -437,6 +492,9 @@ type DryRunEngine struct {
 	leverageCtrl  *DynamicLeverageController
 	macroGuardian *macro.MacroGuardian
 	newsPipeline  *macro.NewsPipeline
+	trendGate     *TrendGate
+	clockGuard    ClockGuard
+	clockBlocked  atomic.Bool
 
 	// Online tick tracking & autonomous cloud parameter hot-reload
 	minHalfSpreadFloorBps float64
@@ -444,12 +502,19 @@ type DryRunEngine struct {
 	recentFills           []TradeRecord
 	running               atomic.Bool
 	stopCh                chan struct{}
+	subCancel             context.CancelFunc
 	wg                    sync.WaitGroup
+	recalibWg             sync.WaitGroup
 
 	// Autonomous self-improving recalibration
 	recalibrator    AutonomousRecalibrator
 	recalibrating   atomic.Bool
 	lastAutoRecalib time.Time
+	recalibBackoff  time.Time // no recalibration before this time (set after a failed run)
+
+	lastFundingAccrual time.Time // last futures funding charge
+	latencyMon         *LatencyMonitor
+	orderLatMon        *LatencyMonitor
 
 	// Real-time Coinbase institutional lead-lag signal oracle
 	cbOracle *CoinbaseSignalOracle
@@ -492,11 +557,15 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	}
 
 	// Guarantee ext4 parent directory dentry is committed to physical storage
+	syncParentDir(dir)
+	return nil
+}
+
+func syncParentDir(dir string) {
 	if df, err := os.Open(dir); err == nil {
 		_ = df.Sync()
 		_ = df.Close()
 	}
-	return nil
 }
 
 // sanitizeJournalTail validates that the journal file ends cleanly with a newline.
@@ -534,18 +603,103 @@ func sanitizeJournalTail(path string) error {
 	}
 
 	// File was truncated mid-line on power cut or contains trailing null bytes.
-	// Find the last clean newline character.
-	lastNL := bytes.LastIndexByte(buf, '\n')
-	if lastNL == -1 {
-		// Entire tail has no newline; truncate file to start fresh
-		return f.Truncate(0)
+	// Scan backwards from EOF in chunks until we find the last newline so >4KB trailing nulls
+	// never wipe an entire multi-week journal.
+	const chunkSize = int64(4096)
+	pos := stat.Size()
+	for pos > 0 {
+		start := pos - chunkSize
+		if start < 0 {
+			start = 0
+		}
+		n := int(pos - start)
+		chunk := make([]byte, n)
+		if _, err := f.ReadAt(chunk, start); err != nil && err != io.EOF {
+			return err
+		}
+		if lastNL := bytes.LastIndexByte(chunk, '\n'); lastNL != -1 {
+			validSize := start + int64(lastNL) + 1
+			if validSize < stat.Size() {
+				if err := f.Truncate(validSize); err != nil {
+					return err
+				}
+				return f.Sync()
+			}
+			return nil
+		}
+		pos = start
 	}
+	if err := f.Truncate(0); err != nil {
+		return err
+	}
+	return f.Sync()
+}
 
-	validSize := offset + int64(lastNL) + 1
-	if validSize < stat.Size() {
-		return f.Truncate(validSize)
+// MarketFeed is the primary market-data source the engine reads book state and liveness from
+// (Binance ingestor or the Coinbase ingestor when Coinbase is the execution venue).
+type MarketFeed interface {
+	IsConnected() bool
+	IsFallback() bool
+	Stats() (total, depths, trades, gaps, reconnects, fallbacks uint64, lastNs, lastRealNs int64)
+	GetL2Book(symbol string) (*marketdata.L2OrderBook, bool)
+	// CopyL2Book copies the symbol's book into dst without allocating (hot path).
+	CopyL2Book(symbol string, dst *marketdata.L2OrderBook) bool
+}
+
+// SetTrendGate restricts new entries to the daily trend direction (call before Start; nil disables).
+func (e *DryRunEngine) SetTrendGate(g *TrendGate) {
+	e.trendGate = g
+}
+
+// ClockGuard reports whether the system clock is verified within the owner's limit (clocksync.Guard).
+type ClockGuard interface {
+	Status() (bool, string)
+}
+
+// SetClockGuard blocks new entries while the clock is unverified or off (call before Start; nil disables).
+func (e *DryRunEngine) SetClockGuard(g ClockGuard) {
+	e.clockGuard = g
+}
+
+// clockEntryAllowed applies the clock guard, logging each change of state once.
+func (e *DryRunEngine) clockEntryAllowed() bool {
+	if e.clockGuard == nil {
+		return true
 	}
-	return nil
+	ok, why := e.clockGuard.Status()
+	if e.clockBlocked.Swap(!ok) != !ok {
+		if ok {
+			fmt.Fprintln(os.Stderr, "[CLOCK] clock verified again; entries allowed")
+		} else {
+			fmt.Fprintf(os.Stderr, "[CLOCK] new entries blocked: %s\n", why)
+		}
+	}
+	return ok
+}
+
+// trendEntryAllowed is the single trend-gate decision for opening/adding orders (exits never call it).
+func (e *DryRunEngine) trendEntryAllowed(side string, now time.Time) bool {
+	if e.cfg.MFTEntriesOff {
+		return false
+	}
+	if !e.clockEntryAllowed() {
+		return false
+	}
+	if e.trendGate == nil {
+		return true
+	}
+	if side == "BUY" {
+		return e.trendGate.AllowLongEntry(now)
+	}
+	return e.trendGate.AllowShortEntry(now)
+}
+
+// SetMarketFeed replaces the primary market feed (call before Start).
+func (e *DryRunEngine) SetMarketFeed(f MarketFeed) {
+	if f == nil {
+		return
+	}
+	e.stream = f
 }
 
 // NewDryRunEngine constructs and recovers or initializes the paper trading engine.
@@ -553,15 +707,25 @@ func NewDryRunEngine(cfg DryRunConfig, ring *engine.SPSCRing, stream *MarketStre
 	if math.IsNaN(cfg.InitialCapital) || math.IsInf(cfg.InitialCapital, 0) || cfg.InitialCapital <= 0 {
 		cfg.InitialCapital = 1000.00
 	}
+	preserveTargetDuration := cfg.TargetDurationExplicit || (cfg.TargetDuration > 0 &&
+		cfg.TargetDuration != 7*24*time.Hour &&
+		cfg.TargetDuration != 14*24*time.Hour &&
+		cfg.TargetDuration != 30*24*time.Hour)
 	switch strings.ToLower(strings.TrimSpace(cfg.WindowPreset)) {
 	case "7d", "1w", "week", "last_week", "last-week":
-		cfg.TargetDuration = 7 * 24 * time.Hour
+		if !preserveTargetDuration {
+			cfg.TargetDuration = 7 * 24 * time.Hour
+		}
 		cfg.WindowPreset = "7d"
 	case "30d", "1m", "month", "last_month", "last-month":
-		cfg.TargetDuration = 30 * 24 * time.Hour
+		if !preserveTargetDuration {
+			cfg.TargetDuration = 30 * 24 * time.Hour
+		}
 		cfg.WindowPreset = "30d"
 	case "14d", "2w", "2week", "two_weeks":
-		cfg.TargetDuration = 14 * 24 * time.Hour
+		if !preserveTargetDuration {
+			cfg.TargetDuration = 14 * 24 * time.Hour
+		}
 		cfg.WindowPreset = "14d"
 	default:
 		if cfg.TargetDuration <= 0 {
@@ -581,7 +745,7 @@ func NewDryRunEngine(cfg DryRunConfig, ring *engine.SPSCRing, stream *MarketStre
 		cfg.MaxDrawdownPct = 2.0
 	}
 	if len(cfg.Symbols) == 0 {
-		cfg.Symbols = []string{"BTCUSDT", "ETHUSDT"}
+		cfg.Symbols = DefaultSymbols()
 	}
 	if math.IsNaN(cfg.KylesLambda) || math.IsInf(cfg.KylesLambda, 0) || cfg.KylesLambda <= 0 {
 		cfg.KylesLambda = 0.25
@@ -637,12 +801,12 @@ func NewDryRunEngine(cfg DryRunConfig, ring *engine.SPSCRing, stream *MarketStre
 	for _, s := range cfg.Symbols {
 		upper := strings.ToUpper(s)
 		symMicro[upper] = newSymbolMicrostructure(upper, cfg.KylesLambda)
+		symMicro[upper].VpinCalc = common.NewVPINCalculator(vpinBucketFor(cfg, upper), 50)
 	}
 
 	e := &DryRunEngine{
 		cfg:                   cfg,
 		ring:                  ring,
-		stream:                stream,
 		stopCh:                make(chan struct{}),
 		conformal:             common.NewSplitConformalCalibrator(0.10),
 		glftMM:                common.NewGLFTMarketMaker(1e-3, 0.05, cfg.MakerFeeBps),
@@ -650,7 +814,7 @@ func NewDryRunEngine(cfg DryRunConfig, ring *engine.SPSCRing, stream *MarketStre
 		adaHedge:              common.NewAdaHedgeEnsemble(7, 0.985),
 		circuitBrk:            experiment.NewMicrostructureCircuitBreaker(1.0),
 		driftGuard:            experiment.NewPageHinkleyDriftGuard(0.15, 12.0),
-		vpinCalc:              common.NewVPINCalculator(5.0, 50),
+		vpinCalc:              common.NewVPINCalculator(5.0, 50), // $5k notional buckets across all symbols
 		riskSafeguard:         NewCircuitBreaker(DefaultCircuitBreakerConfig()),
 		kyleEst:               common.NewKylesLambdaEstimator(0.05, cfg.KylesLambda),
 		tcaTracker:            NewTCAMarkoutTracker(),
@@ -667,7 +831,7 @@ func NewDryRunEngine(cfg DryRunConfig, ring *engine.SPSCRing, stream *MarketStre
 	guardCfg.MaxDailyDrawdownPct = cfg.MaxDrawdownPct
 	maxLev := cfg.MaxLeverage
 	if maxLev <= 0 {
-		maxLev = 3.5
+		maxLev = MaxUnquarantinedLeverage
 	}
 	if cfg.InitialCapital > 0 {
 		buyingPower := cfg.InitialCapital * maxLev
@@ -709,7 +873,12 @@ func NewDryRunEngine(cfg DryRunConfig, ring *engine.SPSCRing, stream *MarketStre
 		// Secondary persistence fallback: reconstruct complete state from append-only trade journal
 		if recState, jErr := e.recoverStateFromJournal(); jErr == nil && recState != nil {
 			e.state = *recState
-			_ = e.saveCheckpoint() // Re-persist reconstructed clean checkpoint to disk
+			e.mu.Lock()
+			e.restoreSymbolMicroStateLocked(time.Now())
+			e.mu.Unlock()
+			if saveErr := e.saveCheckpoint(); saveErr != nil {
+				log.Printf("[DryRunEngine] saveCheckpoint after journal recovery failed: %v", saveErr)
+			}
 		} else {
 			// Initialize fresh state if neither checkpoint nor journal exists
 			now := time.Now()
@@ -752,6 +921,9 @@ func NewDryRunEngine(cfg DryRunConfig, ring *engine.SPSCRing, stream *MarketStre
 		if e.state.WindowPreset == "" {
 			e.state.WindowPreset = cfg.WindowPreset
 		}
+		if !cfg.CleanReset {
+			e.replayJournalSinceCursor()
+		}
 	}
 
 	// Clean reset option: clears contaminated legacy trade counts, win rate, realized PnL, positions, and archives old journal
@@ -774,17 +946,24 @@ func NewDryRunEngine(cfg DryRunConfig, ring *engine.SPSCRing, stream *MarketStre
 				_ = os.Rename(cfg.JournalFile, cfg.JournalFile+".legacy")
 			}
 		}
-		_ = e.saveCheckpoint()
+		if saveErr := e.saveCheckpoint(); saveErr != nil {
+			log.Printf("[DryRunEngine] saveCheckpoint after clean reset failed: %v", saveErr)
+		}
 	}
+
+	// Sync riskSafeguard peak equity and drawdown from restored/initialized state
+	e.syncRiskSafeguardFromState()
 
 	// Ensure journal directory exists and start asynchronous background writer
 	if cfg.JournalFile != "" {
 		_ = sanitizeJournalTail(cfg.JournalFile)
-		_ = os.MkdirAll(filepath.Dir(cfg.JournalFile), 0o755)
+		jDir := filepath.Dir(cfg.JournalFile)
+		_ = os.MkdirAll(jDir, 0o755)
 		f, err := os.OpenFile(cfg.JournalFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 		if err != nil {
 			return nil, fmt.Errorf("failed to open dry run journal %s: %w", cfg.JournalFile, err)
 		}
+		syncParentDir(jDir)
 		e.journal = f
 		e.journalCh = make(chan []byte, 1024)
 		e.journalWg.Add(1)
@@ -804,6 +983,29 @@ func NewDryRunEngine(cfg DryRunConfig, ring *engine.SPSCRing, stream *MarketStre
 	}
 	e.updateTaxReservesLocked()
 
+	if e.state.Goal.Status == "" {
+		e.state.Goal = newGoalState(cfg.MonthlyTargetPct, cfg.TargetWinRatePct)
+	} else {
+		// Resume: keep learned multipliers, adopt any new targets from config
+		nextGoal := newGoalState(cfg.MonthlyTargetPct, cfg.TargetWinRatePct)
+		e.state.Goal.MonthlyTargetPct = nextGoal.MonthlyTargetPct
+		e.state.Goal.TargetWinRatePct = nextGoal.TargetWinRatePct
+		if nextGoal.MonthlyTargetPct <= 0 {
+			e.state.Goal.Status = nextGoal.Status
+		}
+		if e.state.Goal.LeverageMultiplier > 1.0 { // checkpoints written before the target stopped sizing
+			e.state.Goal.LeverageMultiplier = 1.0
+		}
+	}
+	if len(cfg.Symbols) > 0 {
+		e.state.Goal.BenchmarkSymbol = strings.ToUpper(cfg.Symbols[0])
+	}
+
+	e.enforceKillLock()
+
+	if stream != nil { // avoid a typed-nil interface
+		e.stream = stream
+	}
 	return e, nil
 }
 
@@ -839,23 +1041,76 @@ func (e *DryRunEngine) updateTaxReservesLocked() {
 	}
 }
 
+// recomputeEquityLocked recomputes per-position UnrealizedPnL, portfolio UnrealizedPnL,
+// Equity, PeakEquity, MaxDrawdownPct, TotalReturnPct, and tax reserves. Caller must hold e.mu.
+func (e *DryRunEngine) recomputeEquityLocked() {
+	var totalUnrealized float64
+	for _, p := range e.state.Positions {
+		if p == nil {
+			continue
+		}
+		if math.Abs(p.Size) > 1e-8 && p.MarkPrice > 0 {
+			p.UnrealizedPnL = p.Size * (p.MarkPrice - p.AvgEntryPrice)
+		} else {
+			p.UnrealizedPnL = 0
+		}
+		totalUnrealized += p.UnrealizedPnL
+	}
+	e.state.UnrealizedPnL = totalUnrealized
+	e.state.Equity = e.state.Cash + totalUnrealized
+
+	if e.state.Equity > e.state.PeakEquity {
+		e.state.PeakEquity = e.state.Equity
+	}
+	if e.state.PeakEquity > 0 {
+		dd := (e.state.PeakEquity - e.state.Equity) / e.state.PeakEquity * 100.0
+		if dd > e.state.MaxDrawdownPct {
+			e.state.MaxDrawdownPct = dd
+		}
+	}
+	if e.state.InitialCapital > 0 {
+		e.state.TotalReturnPct = (e.state.Equity - e.state.InitialCapital) / e.state.InitialCapital * 100.0
+	}
+	e.updateTaxReservesLocked()
+}
+
+// resetInventorySinceOnZeroOrFlipLocked clears InventorySince when a position hits or crosses zero.
+// Caller must hold e.mu.
+func (e *DryRunEngine) resetInventorySinceOnZeroOrFlipLocked(symbol string, prevSize, newSize float64) {
+	if math.Abs(newSize) < 1e-7 || (prevSize > 1e-7 && newSize < -1e-7) || (prevSize < -1e-7 && newSize > 1e-7) {
+		if sm := e.symMicro[strings.ToUpper(symbol)]; sm != nil {
+			sm.InventorySince = time.Time{}
+		}
+	}
+}
+
 // Start launches the strategy evaluation loop, periodic state checkpointing, and independent feed watchdog.
 func (e *DryRunEngine) Start(ctx context.Context) {
 	if e.running.Swap(true) {
 		return
 	}
 
+	subCtx, cancel := context.WithCancel(ctx)
+	e.mu.Lock()
+	e.subCancel = cancel
+	e.mu.Unlock()
+
 	if e.macroGuardian != nil {
-		e.macroGuardian.Start(ctx)
+		e.macroGuardian.Start(subCtx)
 	}
 	if e.newsPipeline != nil {
-		e.newsPipeline.Start(ctx)
+		e.newsPipeline.Start(subCtx)
 	}
 
 	e.wg.Add(3)
-	go e.runExecutionLoop(ctx)
-	go e.runCheckpointLoop(ctx)
-	go e.runFeedWatchdog(ctx)
+	go e.runExecutionLoop(subCtx)
+	go e.runCheckpointLoop(subCtx)
+	go e.runFeedWatchdog(subCtx)
+	if e.cfg.AuditPath != "" {
+		e.auditStart = time.Now()
+		e.wg.Add(1)
+		go e.runAuditLoop(subCtx, auditPollEvery, auditFirstAfter)
+	}
 }
 
 // Stop terminates the engine, cancels all resting orders, optionally auto-liquidates open inventory to cash, and checkpoints state.
@@ -863,8 +1118,16 @@ func (e *DryRunEngine) Stop() {
 	if !e.running.Swap(false) {
 		return
 	}
+	e.mu.Lock()
+	cancel := e.subCancel
+	e.subCancel = nil
+	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	close(e.stopCh)
 	e.wg.Wait()
+	e.recalibWg.Wait()
 
 	if e.macroGuardian != nil {
 		e.macroGuardian.Stop()
@@ -882,11 +1145,14 @@ func (e *DryRunEngine) Stop() {
 	// 2. Auto TS (Trailing Stop / Liquidation) on Shutdown:
 	// If configured (default true), close any open inventory at current MarkPrice to convert all unrealized PnL to cash
 	if e.cfg.FlattenOnShutdown {
+		e.accrueFundingLocked(time.Now()) // charge funding up to the flatten
 		e.emergencyFlattenLocked("Shutdown_Auto_TS_Flatten")
 	}
 	e.mu.Unlock()
 
-	_ = e.saveCheckpoint()
+	if err := e.saveCheckpoint(); err != nil {
+		log.Printf("[DryRunEngine] saveCheckpoint on stop failed: %v", err)
+	}
 	if e.journalCh != nil {
 		close(e.journalCh)
 		e.journalWg.Wait()
@@ -898,101 +1164,132 @@ func (e *DryRunEngine) Stop() {
 	}
 }
 
-// emergencyFlattenLocked liquidates all open inventory at current mark price and converts unrealized PnL to cash.
+// emergencyFlattenLocked liquidates all open inventory as a taker, at the mark price less size-dependent
+// slippage, and converts its PnL to cash. A position without any known price stays open and keeps its value.
 // Caller MUST hold e.mu.
 func (e *DryRunEngine) emergencyFlattenLocked(reason string) {
+	if e.state.CircuitHalted {
+		e.writeKillLockLocked(reason)
+	}
+	unrealized := 0.0
 	for sym, pos := range e.state.Positions {
-		if pos != nil && pos.Size != 0 && pos.MarkPrice > 0 {
-			closePrice := pos.MarkPrice
-			qty := math.Abs(pos.Size)
-			valUSDT := closePrice * qty
-			realizedPnL := 0.0
-
-			if pos.Size > 0 { // Long position liquidated
-				realizedPnL = pos.Size * (closePrice - pos.AvgEntryPrice)
-			} else { // Short position covered
-				realizedPnL = (-pos.Size) * (pos.AvgEntryPrice - closePrice)
-			}
-			feeUSDT := valUSDT * (e.cfg.TakerFeeBps * 1e-4)
-			netRealizedPnL := realizedPnL - feeUSDT
-			e.state.Cash += netRealizedPnL
-
-			pos.RealizedPnL += netRealizedPnL
-			pos.UnrealizedPnL = 0
-			pos.Size = 0
-			pos.TotalTrades++
-			pos.TakerTrades++
-			pos.TotalVolumeUSDT += valUSDT
-
-			e.state.RealizedPnL += netRealizedPnL
-			e.state.TotalTrades++
-			if netRealizedPnL > 0 {
-				e.state.WinningTrades++
-			} else if netRealizedPnL < 0 {
-				e.state.LosingTrades++
-			}
-
-			// Record liquidation fill in journal/blotter with proper standard BUY/SELL side
-			liqSide := "SELL"
-			if pos.Size < 0 {
-				liqSide = "BUY"
-			}
-			fillRec := TradeRecord{
-				Timestamp:   time.Now().UTC(),
-				Symbol:      sym,
-				Side:        liqSide,
-				Role:        "TAKER_SAFETY",
-				Price:       closePrice,
-				Size:        qty,
-				ValueUSDT:   valUSDT,
-				FeeUSDT:     feeUSDT,
-				EdgeBps:     0.0,
-				SlippageBps: 0.0,
-				PnLRealized: netRealizedPnL,
-				Strategy:    "EMERGENCY_PROTECTIVE_LIQUIDATE: " + reason,
-				DataSource:  e.state.DataSource,
-			}
-			e.recentFills = append([]TradeRecord{fillRec}, e.recentFills...)
-			if len(e.recentFills) > 64 {
-				e.recentFills = e.recentFills[:64]
-			}
-			if e.journalCh != nil {
-				if b, err := json.Marshal(fillRec); err == nil {
-					select {
-					case e.journalCh <- append(b, '\n'):
-					default:
-					}
-				}
+		if pos == nil || pos.Size == 0 {
+			continue
+		}
+		mark := pos.MarkPrice
+		if mark <= 0 {
+			if sm := e.symMicro[sym]; sm != nil {
+				mark = sm.LastMid
 			}
 		}
+		if mark <= 0 {
+			log.Printf("[DryRunEngine] %s: no price to flatten %.8f at (%s), position left open", sym, pos.Size, reason)
+			unrealized += pos.UnrealizedPnL
+			continue
+		}
+		qty := math.Abs(pos.Size)
+		slipBps := e.cfg.KylesLambda * math.Sqrt(qty)
+		closePrice := mark * (1.0 - slipBps*1e-4)
+		if pos.Size < 0 {
+			closePrice = mark * (1.0 + slipBps*1e-4)
+		}
+		valUSDT := closePrice * qty
+		realizedPnL := 0.0
+
+		if pos.Size > 0 { // Long position liquidated
+			realizedPnL = pos.Size * (closePrice - pos.AvgEntryPrice)
+		} else { // Short position covered
+			realizedPnL = (-pos.Size) * (pos.AvgEntryPrice - closePrice)
+		}
+		feeUSDT := valUSDT * (e.cfg.TakerFeeBps * 1e-4)
+		netRealizedPnL := realizedPnL - feeUSDT
+		e.state.Cash += netRealizedPnL
+
+		// Record liquidation fill in journal/blotter with proper standard BUY/SELL side
+		liqSide := "SELL"
+		if pos.Size < 0 {
+			liqSide = "BUY"
+		}
+		roundTripPnL := netRealizedPnL - pos.EntryFeesUSDT
+
+		pos.RealizedPnL += netRealizedPnL
+		pos.UnrealizedPnL = 0
+		resetPositionLifecycle(pos)
+		pos.TotalTrades++
+		pos.TakerTrades++
+		pos.TotalVolumeUSDT += valUSDT
+
+		e.state.RealizedPnL += netRealizedPnL
+		e.state.TotalTrades++
+		e.recordCloseOutcomeLocked(sym, roundTripPnL, valUSDT, "LIQUIDATION", false)
+		fillRec := TradeRecord{
+			Timestamp:   time.Now().UTC(),
+			Symbol:      sym,
+			Side:        liqSide,
+			Role:        "TAKER_SAFETY",
+			Price:       closePrice,
+			Size:        qty,
+			ValueUSDT:   valUSDT,
+			FeeUSDT:     feeUSDT,
+			EdgeBps:     0.0,
+			SlippageBps: slipBps,
+			PnLRealized: netRealizedPnL,
+			Strategy:    "EMERGENCY_PROTECTIVE_LIQUIDATE: " + reason,
+			DataSource:  e.state.DataSource,
+		}
+		e.appendTradeRecord(fillRec)
 	}
-	// Reset unrealized PnL and lock equity into cash
-	e.state.UnrealizedPnL = 0
-	e.state.Equity = e.state.Cash
+	e.state.UnrealizedPnL = unrealized
+	e.state.Equity = e.state.Cash + unrealized
 	e.updateTaxReservesLocked()
 }
 
 // runJournalWriter provides non-blocking, asynchronous serialization of trade records to the journal file
-// with periodic fsync flushes to physical storage to guard against power-cut data loss.
+// and fsyncs after each drained batch to eliminate the power-cut data-loss window.
 func (e *DryRunEngine) runJournalWriter() {
 	defer e.journalWg.Done()
 	if e.journal == nil {
 		return
 	}
-	syncTicker := time.NewTicker(2 * time.Second)
-	defer syncTicker.Stop()
-
 	for {
-		select {
-		case line, ok := <-e.journalCh:
-			if !ok {
-				_ = e.journal.Sync()
-				_ = e.journal.Close()
-				return
+		line, ok := <-e.journalCh
+		if !ok {
+			if err := e.journal.Sync(); err != nil {
+				e.noteFatal("journal sync on close", err)
 			}
-			_, _ = e.journal.Write(line)
-		case <-syncTicker.C:
-			_ = e.journal.Sync()
+			if err := e.journal.Close(); err != nil {
+				e.noteFatal("journal close", err)
+			}
+			return
+		}
+		if _, err := e.journal.Write(line); err != nil {
+			e.noteFatal("journal write", err)
+		}
+		closed := false
+	drain:
+		for {
+			select {
+			case next, ok := <-e.journalCh:
+				if !ok {
+					closed = true
+					break drain
+				}
+				if _, err := e.journal.Write(next); err != nil {
+					e.noteFatal("journal write", err)
+				}
+			default:
+				break drain
+			}
+		}
+		if err := e.journal.Sync(); err != nil {
+			e.noteFatal("journal sync", err)
+		}
+		e.journalSyncCount.Add(1)
+		if closed {
+			if err := e.journal.Close(); err != nil {
+				e.noteFatal("journal close", err)
+			}
+			return
 		}
 	}
 }
@@ -1037,7 +1334,11 @@ func (e *DryRunEngine) checkFeedLiveness() {
 				e.activeOrders[sym] = nil
 			}
 		}
-		e.state.FeedDownSeconds += 0.10
+		// Avoid double-counting when processMarketEvent is actively receiving fallback ticks
+		// and incrementing FeedDownSeconds by exact inter-tick elapsed time.
+		if e.state.DataSource != "fallback" || feedStale {
+			e.state.FeedDownSeconds += 0.10
+		}
 	}
 }
 
@@ -1050,12 +1351,26 @@ func (e *DryRunEngine) State() DryRunState {
 	// Deep copy positions
 	cp.Positions = make(map[string]*Position, len(e.state.Positions))
 	for k, v := range e.state.Positions {
+		if v == nil {
+			continue
+		}
 		posCopy := *v
 		cp.Positions[k] = &posCopy
 	}
 	cp.DailyReturns = append([]float64(nil), e.state.DailyReturns...)
+	cp.Goal.RecentTradeBps = append([]float64(nil), e.state.Goal.RecentTradeBps...)
 
-	// Deep copy active resting maker orders for UI & telemetry
+	// Deep copy Expectancy.ByReason to prevent concurrent map read/write races on State() snapshots.
+	if len(e.state.Expectancy.ByReason) > 0 {
+		byReason := make(map[string]*ExitStats, len(e.state.Expectancy.ByReason))
+		for k, v := range e.state.Expectancy.ByReason {
+			if v != nil {
+				stCopy := *v
+				byReason[k] = &stCopy
+			}
+		}
+		cp.Expectancy.ByReason = byReason
+	}
 	cp.ActiveOrders = make(map[string][]ActiveMakerOrder, len(e.activeOrders))
 	for sym, ords := range e.activeOrders {
 		if len(ords) > 0 {
@@ -1102,6 +1417,11 @@ func (e *DryRunEngine) State() DryRunState {
 	if e.newsPipeline != nil {
 		newsRep := e.newsPipeline.Evaluate(now)
 		cp.NewsSentiment = &newsRep
+	}
+
+	if e.trendGate != nil {
+		tg := e.trendGate.Snapshot(now)
+		cp.TrendGate = &tg
 	}
 
 	if e.cbOracle != nil {
@@ -1193,7 +1513,8 @@ func (e *DryRunEngine) RecentFills() []TradeRecord {
 // StreamStats returns real-time event counts from the public WebSocket ingestor.
 func (e *DryRunEngine) StreamStats() (total, depths, trades, gaps, reconnects, fallbacks uint64, lastNs int64) {
 	if e.stream != nil {
-		return e.stream.Stats()
+		total, depths, trades, gaps, reconnects, fallbacks, lastNs, _ = e.stream.Stats()
+		return total, depths, trades, gaps, reconnects, fallbacks, lastNs
 	}
 	return 0, 0, 0, 0, 0, 0, 0
 }
@@ -1212,7 +1533,15 @@ func (e *DryRunEngine) runCheckpointLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			e.maybeReloadCloudParams()
-			_ = e.saveCheckpoint()
+			e.mu.Lock()
+			now := time.Now()
+			e.accrueFundingLocked(now)
+			e.updateLatencyStateLocked()
+			e.maybeEvaluateGoalLocked(now)
+			e.mu.Unlock()
+			if err := e.saveCheckpoint(); err != nil {
+				e.noteFatal("periodic checkpoint", err)
+			}
 		}
 	}
 }
@@ -1228,7 +1557,12 @@ type cloudOptimalParams struct {
 
 // maybeReloadCloudParams hot-reloads optimal parameters from cloud optimization without interrupting trading.
 func (e *DryRunEngine) maybeReloadCloudParams() {
-	candidates := []string{"/home/everett/piquant-data/config/optimal_params.json"}
+	if e.cfg.DisableCloudParams {
+		return
+	}
+	// Only the engine's own data and state directories: a hard-coded home path made tests on the Pi
+	// load the Pi's live parameters (DataDir already defaults to ~/piquant-data).
+	var candidates []string
 	if e.cfg.DataDir != "" {
 		candidates = append(candidates,
 			filepath.Join(e.cfg.DataDir, "config/optimal_params.json"),
@@ -1294,6 +1628,15 @@ func (e *DryRunEngine) maybeReloadCloudParams() {
 		e.minHalfSpreadFloorBps = mhs
 	}
 	if e.leverageCtrl != nil {
+		if e.cfg.PinBaseLeverage {
+			params.BaseLeverage = 0 // 0 leaves the operator's explicit value in place
+		}
+		if e.cfg.PinMaxLeverage {
+			params.MaxLeverageCap = 0
+		}
+		if e.cfg.PinClipFraction {
+			params.ClipFraction = 0
+		}
 		e.leverageCtrl.UpdateCloudParams(params.BaseLeverage, params.MaxLeverageCap, params.ClipFraction)
 	}
 	e.mu.Unlock()
@@ -1313,6 +1656,10 @@ func (e *DryRunEngine) SetCoinbaseOracle(oracle *CoinbaseSignalOracle) {
 	e.cbOracle = oracle
 }
 
+// recalibFailureBackoff is how long to wait before retrying after a failed recalibration
+// (e.g. no tick data on disk), so a persistent failure is not retried every 3 minutes.
+const recalibFailureBackoff = time.Hour
+
 // maybeTriggerAutoRecalibrationLocked asynchronously executes a fast walk-forward backtest grid search
 // and hot-reloads optimal parameters when money leakage or consecutive losses occur.
 // Caller must hold e.mu.
@@ -1323,9 +1670,14 @@ func (e *DryRunEngine) maybeTriggerAutoRecalibrationLocked(symbol string) {
 	if recal == nil || e.recalibrating.Load() {
 		return
 	}
+	select {
+	case <-e.stopCh:
+		return // the shutdown flatten records closes after Stop has waited for recalibration
+	default:
+	}
 	now := time.Now()
-	if now.Sub(last) < 3*time.Minute {
-		return // Cooldown: at most once every 3 minutes
+	if now.Sub(last) < 3*time.Minute || now.Before(e.recalibBackoff) {
+		return // Cooldown: at most once every 3 minutes, and back off after failures
 	}
 
 	e.recalibrating.Store(true)
@@ -1335,16 +1687,29 @@ func (e *DryRunEngine) maybeTriggerAutoRecalibrationLocked(symbol string) {
 	capVal := e.state.Equity
 	dDir := e.cfg.DataDir
 
+	e.recalibWg.Add(1)
 	go func() {
+		defer e.recalibWg.Done()
 		defer e.recalibrating.Store(false)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
+		e.recalibWg.Add(1) // still above zero here, so Stop's Wait covers it
+		go func() {
+			defer e.recalibWg.Done()
+			select {
+			case <-e.stopCh:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
 
 		err := recal(ctx, symbol, capVal, dDir)
 		if err != nil {
-			fmt.Printf("[AUTO-ADAPT] %s: Recalibration error: %v\n", symbol, err)
+			fmt.Printf("[AUTO-ADAPT] %s: Recalibration skipped, parameters unchanged (retry in %s): %v\n",
+				symbol, recalibFailureBackoff, err)
 			e.mu.Lock()
 			e.state.SelfAdaptation.Status = "RECALIB_ERROR: " + err.Error()
+			e.recalibBackoff = time.Now().Add(recalibFailureBackoff)
 			e.mu.Unlock()
 			return
 		}
@@ -1396,9 +1761,12 @@ func (e *DryRunEngine) saveCheckpoint() error {
 			}
 			e.state.HoursRemaining = rem.Hours()
 
-			// Daily returns tracking at day rollover
+			// Daily returns tracking at day rollover (pad any multi-day offline gap once with 0.0)
 			dayIndex := int(elapsed.Hours() / 24.0)
 			if dayIndex > len(e.state.DailyReturns) && dayIndex <= maxDays {
+				for len(e.state.DailyReturns) < dayIndex-1 {
+					e.state.DailyReturns = append(e.state.DailyReturns, 0.0)
+				}
 				prevEquity := e.state.InitialCapital
 				if len(e.state.DailyReturns) > 0 {
 					eq := e.state.InitialCapital
@@ -1493,6 +1861,7 @@ func (e *DryRunEngine) saveCheckpoint() error {
 		cbSnap := e.cbOracle.Snapshot()
 		e.state.Coinbase = &cbSnap
 	}
+	e.state.LastFundingAccrual = e.lastFundingAccrual
 
 	data, err := json.MarshalIndent(e.state, "", "  ")
 	e.mu.Unlock()
@@ -1504,9 +1873,16 @@ func (e *DryRunEngine) saveCheckpoint() error {
 		return nil
 	}
 
-	// Rotate existing valid checkpoint to .bak for dual-slot crash safety
-	if _, err := os.Stat(e.cfg.StateFile); err == nil {
-		_ = os.Rename(e.cfg.StateFile, e.cfg.StateFile+".bak")
+	// Rotate existing valid checkpoint to .bak for dual-slot crash safety.
+	// Only overwrite .bak if the current primary file is valid JSON so a corrupt primary never destroys .bak.
+	if oldBytes, err := os.ReadFile(e.cfg.StateFile); err == nil {
+		if trimmed := bytes.Trim(oldBytes, "\x00\r\n \t"); len(trimmed) > 0 && json.Valid(trimmed) {
+			if bakErr := atomicWriteFile(e.cfg.StateFile+".bak", oldBytes, 0o644); bakErr != nil {
+				log.Printf("[DryRunEngine] checkpoint .bak rotation failed: %v", bakErr)
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		log.Printf("[DryRunEngine] checkpoint read before .bak rotation failed: %v", err)
 	}
 
 	// Write atomically with fsync and directory sync
@@ -1536,6 +1912,8 @@ func (e *DryRunEngine) loadCheckpoint() error {
 	var unmarshalErr error
 	if len(cleanData) > 0 {
 		unmarshalErr = json.Unmarshal(cleanData, &st)
+	} else {
+		unmarshalErr = fmt.Errorf("empty checkpoint file %s", e.cfg.StateFile)
 	}
 
 	if len(cleanData) == 0 || unmarshalErr != nil {
@@ -1548,12 +1926,16 @@ func (e *DryRunEngine) loadCheckpoint() error {
 				if err := json.Unmarshal(cleanBak, &st); err == nil {
 					unmarshalErr = nil
 					_ = os.Rename(e.cfg.StateFile, e.cfg.StateFile+".corrupted")
+				} else {
+					unmarshalErr = err
 				}
+			} else {
+				unmarshalErr = fmt.Errorf("empty backup checkpoint file %s.bak", e.cfg.StateFile)
 			}
 		}
 		if unmarshalErr != nil {
 			_ = os.Rename(e.cfg.StateFile, e.cfg.StateFile+".corrupted")
-			return os.ErrNotExist
+			return fmt.Errorf("corrupt or empty checkpoint %s: %w", e.cfg.StateFile, unmarshalErr)
 		}
 	}
 
@@ -1598,6 +1980,8 @@ func (e *DryRunEngine) loadCheckpoint() error {
 
 	e.mu.Lock()
 	e.state = st
+	e.lastFundingAccrual = st.LastFundingAccrual
+	e.restoreSymbolMicroStateLocked(now)
 	e.mu.Unlock()
 
 	// Pre-load recent fills from journal tail so in-memory blotter is warm on startup
@@ -1631,8 +2015,51 @@ func (e *DryRunEngine) loadCheckpoint() error {
 	return nil
 }
 
-// recoverStateFromJournal replays dryrun_journal.jsonl to reconstruct complete state if checkpoint was lost or corrupted.
-func (e *DryRunEngine) recoverStateFromJournal() (*DryRunState, error) {
+// syncRiskSafeguardFromState aligns the intraday CircuitBreaker's equity watermark and drawdown
+// with the loaded or recovered DryRunState.
+func (e *DryRunEngine) syncRiskSafeguardFromState() {
+	if e.riskSafeguard == nil {
+		return
+	}
+	e.mu.RLock()
+	peak := e.state.PeakEquity
+	eq := e.state.Equity
+	e.mu.RUnlock()
+
+	e.riskSafeguard.PeakEquity = peak
+	e.riskSafeguard.CurrentEquity = eq
+	if peak > 0 && eq < peak {
+		dd := (peak - eq) / peak * 100.0
+		e.riskSafeguard.CurrentDrawdownPct = dd
+		e.riskSafeguard.DrawdownBps = dd * 100.0
+	} else {
+		e.riskSafeguard.CurrentDrawdownPct = 0
+		e.riskSafeguard.DrawdownBps = 0
+	}
+}
+
+// restoreSymbolMicroStateLocked restores per-symbol runtime microstructure state
+// (InventorySince and scalping regime/loss-streak state) from persisted DryRunState.
+// Caller must hold e.mu.
+func (e *DryRunEngine) restoreSymbolMicroStateLocked(now time.Time) {
+	for sym, ss := range e.state.ScalpingState {
+		sm := e.getOrCreateSymbolMicro(sym)
+		sm.ScalpingDisabled = !ss.ScalpingEnabled
+		sm.ScalpingDisabledReason = ss.Reason
+		sm.ConsecutiveLosses = ss.ConsecutiveLoss
+	}
+	for sym, pos := range e.state.Positions {
+		if pos != nil && math.Abs(pos.Size) > 1e-8 && pos.HoldingSec > 0 {
+			sm := e.getOrCreateSymbolMicro(sym)
+			if sm.InventorySince.IsZero() {
+				sm.InventorySince = now.Add(-time.Duration(pos.HoldingSec * float64(time.Second)))
+			}
+		}
+	}
+}
+
+// readJournalRecords parses all valid TradeRecords from e.cfg.JournalFile.
+func (e *DryRunEngine) readJournalRecords() ([]TradeRecord, error) {
 	if e.cfg.JournalFile == "" {
 		return nil, os.ErrNotExist
 	}
@@ -1653,6 +2080,197 @@ func (e *DryRunEngine) recoverStateFromJournal() (*DryRunState, error) {
 		if err := json.Unmarshal(line, &rec); err == nil && rec.Symbol != "" {
 			records = append(records, rec)
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return records, nil
+}
+
+// applyJournalRecord replays a single TradeRecord onto st, replicating EntryFeesUSDT pro-rata logic,
+// winLossEpsilon scratch classification, and journal cursor tracking.
+func applyJournalRecord(st *DryRunState, r TradeRecord) {
+	if st.Positions == nil {
+		st.Positions = make(map[string]*Position)
+	}
+	pos := st.Positions[r.Symbol]
+	if pos == nil {
+		pos = &Position{Symbol: r.Symbol}
+		st.Positions[r.Symbol] = pos
+	}
+
+	st.Cash += r.PnLRealized
+	st.RealizedPnL += r.PnLRealized
+	st.TotalTrades++
+	pos.TotalTrades++
+	pos.RealizedPnL += r.PnLRealized
+	pos.TotalVolumeUSDT += r.ValueUSDT
+
+	if r.Role == "MAKER" {
+		pos.MakerTrades++
+	} else {
+		pos.TakerTrades++
+	}
+
+	oldSize := pos.Size
+	prevAbsSize := math.Abs(oldSize)
+	closeQty := 0.0
+	isClosing := false
+	if r.Side == "BUY" && oldSize < -1e-8 {
+		isClosing = true
+		closeQty = math.Min(-oldSize, r.Size)
+	} else if r.Side == "SELL" && oldSize > 1e-8 {
+		isClosing = true
+		closeQty = math.Min(oldSize, r.Size)
+	} else if strings.Contains(r.Side, "LIQUIDATE") {
+		isClosing = true
+		closeQty = prevAbsSize
+	}
+
+	if r.Side == "BUY" {
+		newSize := pos.Size + r.Size
+		if math.Abs(newSize) < 1e-7 {
+			newSize = 0.0
+			pos.AvgEntryPrice = 0.0
+			pos.PeakPrice = 0.0
+			pos.TrailingStop = 0.0
+			pos.HoldingSec = 0.0
+		} else if newSize > 0 {
+			if pos.Size >= 0 {
+				pos.AvgEntryPrice = (pos.AvgEntryPrice*pos.Size + r.Price*r.Size) / newSize
+			} else {
+				pos.AvgEntryPrice = r.Price
+				pos.PeakPrice = r.Price
+				pos.TrailingStop = 0.0
+				pos.HoldingSec = 0.0
+			}
+			if pos.PeakPrice <= 0 {
+				pos.PeakPrice = r.Price
+			}
+		}
+		pos.Size = newSize
+	} else if r.Side == "SELL" {
+		newSize := pos.Size - r.Size
+		if math.Abs(newSize) < 1e-7 {
+			newSize = 0.0
+			pos.AvgEntryPrice = 0.0
+			pos.PeakPrice = 0.0
+			pos.TrailingStop = 0.0
+			pos.HoldingSec = 0.0
+		} else if newSize < 0 {
+			if pos.Size <= 0 {
+				pos.AvgEntryPrice = (pos.AvgEntryPrice*(-pos.Size) + r.Price*r.Size) / (-newSize)
+			} else {
+				pos.AvgEntryPrice = r.Price
+				pos.PeakPrice = r.Price
+				pos.TrailingStop = 0.0
+				pos.HoldingSec = 0.0
+			}
+			if pos.PeakPrice <= 0 {
+				pos.PeakPrice = r.Price
+			}
+		}
+		pos.Size = newSize
+	} else if strings.Contains(r.Side, "LIQUIDATE") {
+		pos.Size = 0.0
+		pos.AvgEntryPrice = 0.0
+		pos.PeakPrice = 0.0
+		pos.TrailingStop = 0.0
+		pos.HoldingSec = 0.0
+	}
+
+	roundTripPnL := r.PnLRealized
+	closeFee := r.FeeUSDT
+	openFee := 0.0
+	if r.Size > 0 {
+		closeFee = r.FeeUSDT * closeQty / r.Size
+		openFee = r.FeeUSDT - closeFee
+	}
+	if isClosing && prevAbsSize > 0 {
+		entryShare := pos.EntryFeesUSDT * math.Min(1.0, closeQty/prevAbsSize)
+		pos.EntryFeesUSDT -= entryShare
+		roundTripPnL = (r.PnLRealized + r.FeeUSDT - closeFee) - entryShare
+	}
+	if math.Abs(pos.Size) < 1e-7 {
+		pos.EntryFeesUSDT = 0
+	}
+	if math.Abs(openFee) > 1e-12 && math.Abs(pos.Size) > 1e-7 { // negative on a rebate
+		pos.EntryFeesUSDT += openFee
+	}
+
+	if isClosing {
+		switch {
+		case roundTripPnL > winLossEpsilon:
+			st.WinningTrades++
+		case roundTripPnL < -winLossEpsilon:
+			st.LosingTrades++
+		default:
+			// Scratch: neither a win nor a loss
+		}
+	}
+
+	st.Equity = st.Cash
+	if st.Equity > st.PeakEquity {
+		st.PeakEquity = st.Equity
+	}
+	if st.PeakEquity > 0 {
+		dd := (st.PeakEquity - st.Equity) / st.PeakEquity * 100.0
+		if dd > st.MaxDrawdownPct {
+			st.MaxDrawdownPct = dd
+		}
+	}
+
+	if r.JournalSeq > st.LastJournalSeq {
+		st.LastJournalSeq = r.JournalSeq
+	} else if r.JournalSeq == 0 {
+		st.LastJournalSeq++
+	}
+	if r.Timestamp.After(st.LastJournalTimestamp) {
+		st.LastJournalTimestamp = r.Timestamp
+	}
+}
+
+// replayJournalSinceCursor replays any journal records newer than the loaded checkpoint's
+// sequence/timestamp cursor onto e.state.
+func (e *DryRunEngine) replayJournalSinceCursor() {
+	records, err := e.readJournalRecords()
+	if err != nil || len(records) == 0 {
+		return
+	}
+
+	e.mu.Lock()
+	replayed := 0
+	for _, r := range records {
+		isNewer := false
+		if r.JournalSeq > 0 && (e.state.LastJournalSeq > 0 || e.state.TotalTrades == 0) {
+			isNewer = r.JournalSeq > e.state.LastJournalSeq
+		} else if !e.state.LastJournalTimestamp.IsZero() {
+			isNewer = r.Timestamp.After(e.state.LastJournalTimestamp)
+		} else if !e.state.LastCheckpoint.IsZero() {
+			isNewer = r.Timestamp.After(e.state.LastCheckpoint)
+		}
+		if !isNewer {
+			continue
+		}
+		applyJournalRecord(&e.state, r)
+		replayed++
+	}
+	if replayed > 0 {
+		if closed := e.state.WinningTrades + e.state.LosingTrades; closed > 0 {
+			e.state.WinRate = float64(e.state.WinningTrades) / float64(closed) * 100.0
+		} else if e.state.TotalTrades > 0 {
+			e.state.WinRate = float64(e.state.WinningTrades) / float64(e.state.TotalTrades) * 100.0
+		}
+		e.recomputeEquityLocked()
+	}
+	e.mu.Unlock()
+}
+
+// recoverStateFromJournal replays dryrun_journal.jsonl to reconstruct complete state if checkpoint was lost or corrupted.
+func (e *DryRunEngine) recoverStateFromJournal() (*DryRunState, error) {
+	records, err := e.readJournalRecords()
+	if err != nil {
+		return nil, err
 	}
 	if len(records) == 0 {
 		return nil, os.ErrNotExist
@@ -1684,105 +2302,7 @@ func (e *DryRunEngine) recoverStateFromJournal() (*DryRunState, error) {
 	}
 
 	for _, r := range records {
-		pos := st.Positions[r.Symbol]
-		if pos == nil {
-			pos = &Position{Symbol: r.Symbol}
-			st.Positions[r.Symbol] = pos
-		}
-
-		st.Cash += r.PnLRealized
-		st.RealizedPnL += r.PnLRealized
-		st.TotalTrades++
-		pos.TotalTrades++
-		pos.RealizedPnL += r.PnLRealized
-		pos.TotalVolumeUSDT += r.ValueUSDT
-
-		if r.Role == "MAKER" {
-			pos.MakerTrades++
-		} else {
-			pos.TakerTrades++
-		}
-
-		oldSize := pos.Size
-		isClosing := false
-		if r.Side == "BUY" && oldSize < -1e-8 {
-			isClosing = true
-		} else if r.Side == "SELL" && oldSize > 1e-8 {
-			isClosing = true
-		} else if strings.Contains(r.Side, "LIQUIDATE") {
-			isClosing = true
-		}
-
-		if r.Side == "BUY" {
-			newSize := pos.Size + r.Size
-			if math.Abs(newSize) < 1e-7 {
-				newSize = 0.0
-				pos.AvgEntryPrice = 0.0
-				pos.PeakPrice = 0.0
-				pos.TrailingStop = 0.0
-				pos.HoldingSec = 0.0
-			} else if newSize > 0 {
-				if pos.Size >= 0 {
-					pos.AvgEntryPrice = (pos.AvgEntryPrice*pos.Size + r.Price*r.Size) / newSize
-				} else {
-					pos.AvgEntryPrice = r.Price
-					pos.PeakPrice = r.Price
-					pos.TrailingStop = 0.0
-					pos.HoldingSec = 0.0
-				}
-				if pos.PeakPrice <= 0 {
-					pos.PeakPrice = r.Price
-				}
-			}
-			pos.Size = newSize
-		} else if r.Side == "SELL" {
-			newSize := pos.Size - r.Size
-			if math.Abs(newSize) < 1e-7 {
-				newSize = 0.0
-				pos.AvgEntryPrice = 0.0
-				pos.PeakPrice = 0.0
-				pos.TrailingStop = 0.0
-				pos.HoldingSec = 0.0
-			} else if newSize < 0 {
-				if pos.Size <= 0 {
-					pos.AvgEntryPrice = (pos.AvgEntryPrice*(-pos.Size) + r.Price*r.Size) / (-newSize)
-				} else {
-					pos.AvgEntryPrice = r.Price
-					pos.PeakPrice = r.Price
-					pos.TrailingStop = 0.0
-					pos.HoldingSec = 0.0
-				}
-				if pos.PeakPrice <= 0 {
-					pos.PeakPrice = r.Price
-				}
-			}
-			pos.Size = newSize
-		} else if strings.Contains(r.Side, "LIQUIDATE") {
-			pos.Size = 0.0
-			pos.AvgEntryPrice = 0.0
-			pos.PeakPrice = 0.0
-			pos.TrailingStop = 0.0
-			pos.HoldingSec = 0.0
-		}
-
-		if isClosing {
-			if r.PnLRealized > 0 {
-				st.WinningTrades++
-			} else {
-				st.LosingTrades++
-			}
-		}
-
-		st.Equity = st.Cash
-		if st.Equity > st.PeakEquity {
-			st.PeakEquity = st.Equity
-		}
-		if st.PeakEquity > 0 {
-			dd := (st.PeakEquity - st.Equity) / st.PeakEquity * 100.0
-			if dd > st.MaxDrawdownPct {
-				st.MaxDrawdownPct = dd
-			}
-		}
+		applyJournalRecord(st, r)
 	}
 
 	if st.TotalTrades > 0 {
@@ -1825,27 +2345,29 @@ func (e *DryRunEngine) recoverStateFromJournal() (*DryRunState, error) {
 // runExecutionLoop consumes MarketEvents from SPSCRing and evaluates quantitative signals.
 func (e *DryRunEngine) runExecutionLoop(ctx context.Context) {
 	defer e.wg.Done()
+	if e.ring == nil {
+		return
+	}
 
-	var eventCount uint64
-
-	for {
+	// Core placement belongs to the service manager (CPUAffinity=): pinning only this thread would put a
+	// cross-thread hand-off between the feed reader and this loop.
+	done, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
 		select {
-		case <-ctx.Done():
-			return
 		case <-e.stopCh:
+			cancel()
+		case <-done.Done():
+		}
+	}()
+
+	for e.ring.Wait(done.Done()) {
+		if done.Err() != nil {
 			return
-		default:
 		}
-
-		ev, ok := e.ring.Pop()
-		if !ok {
-			// Ring is empty; yield processor briefly
-			time.Sleep(50 * time.Microsecond)
-			continue
+		if ev, ok := e.ring.Pop(); ok {
+			e.processMarketEvent(&ev)
 		}
-
-		eventCount++
-		e.processMarketEvent(&ev)
 	}
 }
 
@@ -1861,19 +2383,43 @@ func (e *DryRunEngine) getOrCreateSymbolMicro(symbol string) *SymbolMicrostructu
 	sm, ok := e.symMicro[symbol]
 	if !ok || sm == nil {
 		sm = newSymbolMicrostructure(symbol, e.cfg.KylesLambda)
+		sm.VpinCalc = common.NewVPINCalculator(vpinBucketFor(e.cfg, symbol), 50)
 		e.symMicro[symbol] = sm
 	}
 	return sm
 }
 
 // processMarketEvent executes hot-path pricing and order matching.
-func (e *DryRunEngine) processMarketEvent(ev *engine.MarketEvent) {
-	symbol := "BTCUSDT"
-	if int(ev.SymbolID) < len(e.cfg.Symbols) {
-		symbol = strings.ToUpper(e.cfg.Symbols[ev.SymbolID])
-	} else if ev.SymbolID == 1 {
-		symbol = "ETHUSDT"
+// vpinBucketUSDK is the per-symbol VPIN volume bucket in thousands of USD. Buckets used to be sized in coins
+// (25 BTC), which on Binance.US (~1.3 BTC/hour) needed ~40 days to fill 50 buckets, so the toxicity filter
+// never engaged; $10k buckets fill in ~5 h (BTC) / ~15 h (ETH) at observed Binance.US volume.
+const vpinBucketUSDK = 10.0
+
+// CoinbaseVPINBucketsUSDK sizes VPIN buckets for Coinbase spot flow. Measured 2026-11-11 over 3 min of ticker
+// trades: BTC-USD ~$70M/h, ETH-USD ~$10M/h. $10k buckets held 1-3 trades each, so VPIN read 0.81 (BTC) and 0.74
+// (ETH) on ordinary flow, tripped TOXIC_DEFENSE and cut leverage below one BTC nano contract. These sizes give
+// 50 buckets ~ 45 min (BTC) and ~ 75 min (ETH), with VPIN ~0.2-0.4 on the same trades.
+var CoinbaseVPINBucketsUSDK = map[string]float64{"BTC": 1000, "ETH": 250, "SOL": 250}
+
+// vpinBucketFor returns the VPIN bucket ($k) for symbol from cfg.VPINBucketUSDK by prefix, else the default.
+func vpinBucketFor(cfg DryRunConfig, symbol string) float64 {
+	u := strings.ToUpper(symbol)
+	for prefix, v := range cfg.VPINBucketUSDK {
+		if v > 0 && strings.HasPrefix(u, strings.ToUpper(prefix)) {
+			return v
+		}
 	}
+	return vpinBucketUSDK
+}
+
+// vpinNotionalK converts a trade to thousands of USD so VPIN buckets are venue- and asset-comparable.
+func vpinNotionalK(price, size float64) float64 { return price * size / 1000 }
+
+func (e *DryRunEngine) processMarketEvent(ev *engine.MarketEvent) {
+	if int(ev.SymbolID) >= len(e.cfg.Symbols) {
+		return // an event for a symbol this engine does not trade
+	}
+	symbol := strings.ToUpper(e.cfg.Symbols[ev.SymbolID])
 
 	price := ev.Price
 	if math.IsNaN(price) || math.IsInf(price, 0) || price <= 0 {
@@ -1889,6 +2435,10 @@ func (e *DryRunEngine) processMarketEvent(ev *engine.MarketEvent) {
 	}
 
 	e.mu.Lock()
+	if !isFallback && !e.tickOKLocked(symbol, price, now) {
+		e.mu.Unlock()
+		return
+	}
 	if isFallback {
 		e.state.DataSource = "fallback"
 		e.state.QuotingPaused = true
@@ -1927,30 +2477,11 @@ func (e *DryRunEngine) processMarketEvent(ev *engine.MarketEvent) {
 		e.state.Positions[symbol] = pos
 	}
 	pos.MarkPrice = price
-	if pos.Size != 0 {
-		pos.UnrealizedPnL = pos.Size * (price - pos.AvgEntryPrice)
-	} else {
-		pos.UnrealizedPnL = 0
-	}
-
-	// Recompute total portfolio equity
-	var totalUnrealized float64
-	for _, p := range e.state.Positions {
-		totalUnrealized += p.UnrealizedPnL
-	}
-	e.state.UnrealizedPnL = totalUnrealized
-	e.state.Equity = e.state.Cash + totalUnrealized
-
-	if e.state.Equity > e.state.PeakEquity {
-		e.state.PeakEquity = e.state.Equity
-	}
+	e.recomputeEquityLocked()
 
 	// Check hard portfolio max drawdown circuit breaker
 	if e.state.PeakEquity > 0 {
 		dd := (e.state.PeakEquity - e.state.Equity) / e.state.PeakEquity * 100.0
-		if dd > e.state.MaxDrawdownPct {
-			e.state.MaxDrawdownPct = dd
-		}
 		if dd >= e.cfg.MaxDrawdownPct && !e.state.CircuitHalted {
 			e.state.CircuitHalted = true
 			e.state.CircuitHaltReason = fmt.Sprintf("Emergency Circuit Breaker: Max Drawdown breached (%.2f%% >= %.2f%%)", dd, e.cfg.MaxDrawdownPct)
@@ -1960,11 +2491,6 @@ func (e *DryRunEngine) processMarketEvent(ev *engine.MarketEvent) {
 			e.emergencyFlattenLocked("Circuit_Breaker_Drawdown_Breach")
 		}
 	}
-
-	if e.state.InitialCapital > 0 {
-		e.state.TotalReturnPct = (e.state.Equity - e.state.InitialCapital) / e.state.InitialCapital * 100.0
-	}
-	e.updateTaxReservesLocked()
 	sm := e.getOrCreateSymbolMicro(symbol)
 
 	// Update TCA multi-horizon markouts on incoming live market tick
@@ -1985,9 +2511,10 @@ func (e *DryRunEngine) processMarketEvent(ev *engine.MarketEvent) {
 	// consume the queue ahead (hftbacktest fill realism).
 	if ev.Kind == 0 {
 		isBuyerMaker := (ev.Side == 2)
+		notionalK := vpinNotionalK(price, ev.Size)
 		// Update per-symbol microstructure estimators (prevents BTC/ETH price cross-contamination)
 		if sm.VpinCalc != nil {
-			sm.VpinCalc.UpdateTrade(price, ev.Size, isBuyerMaker)
+			sm.VpinCalc.UpdateTrade(price, notionalK, isBuyerMaker)
 		}
 		if sm.KyleEst != nil {
 			sm.KyleEst.UpdateTrade(price, ev.Size, isBuyerMaker)
@@ -2009,7 +2536,7 @@ func (e *DryRunEngine) processMarketEvent(ev *engine.MarketEvent) {
 
 		// Also keep global diagnostic estimators updated
 		if e.vpinCalc != nil {
-			e.vpinCalc.UpdateTrade(price, ev.Size, isBuyerMaker)
+			e.vpinCalc.UpdateTrade(price, notionalK, isBuyerMaker)
 		}
 		if e.kyleEst != nil {
 			e.kyleEst.UpdateTrade(price, ev.Size, isBuyerMaker)
@@ -2045,7 +2572,12 @@ func (e *DryRunEngine) matchMakerOrders(symbol string, tradePrice float64, trade
 		return
 	}
 
-	var remaining []*ActiveMakerOrder
+	// Filter in place (no per-trade allocation on the Pi); writes never pass the read index.
+	remaining := orders[:0]
+	contract := e.contractSize(symbol)
+	left := tradeSize // at-touch volume our own orders have not yet consumed
+	tick := e.tickSize(symbol)
+	tickTol := tick * 0.51
 	for _, ord := range orders {
 		// Cancel propagation delay: if order was canceled and cancel transit duration has passed, prune it
 		if !ord.CancelingUntil.IsZero() && now.After(ord.CancelingUntil) {
@@ -2058,44 +2590,66 @@ func (e *DryRunEngine) matchMakerOrders(symbol string, tradePrice float64, trade
 			continue
 		}
 
-		filled := false
+		fillQty := 0.0
+		atTouch := false
 		// Strict hftbacktest fill realism:
 		// 1. Price-through tolerance is half a tick, calibrated per symbol (e.g. $0.051 for BTCUSDT, $0.0051 for ETHUSDT).
 		// 2. Trade aggressor must be on the opposite side of our resting limit order:
 		//    - Resting BUY bid fills against SELLER-initiated trades (tradeSide == 2, isBuyerMaker == true) or downward price sweep.
 		//    - Resting SELL ask fills against BUYER-initiated trades (tradeSide == 1, isBuyerMaker == false) or upward price sweep.
-		tick := symbolTickSize(symbol)
-		tickTol := tick * 0.51
+		// 3. A print beyond our price means price priority filled us completely. A print at our price only
+		//    gives us the volume left after the queue, so the order may fill in parts.
 		if ord.Side == "BUY" && (tradeSide == 2 || tradePrice < ord.Price-tickTol) {
 			if tradePrice < ord.Price-tickTol {
 				// Market swept completely through our bid price level
-				filled = true
+				fillQty = ord.Size
 			} else if math.Abs(tradePrice-ord.Price) <= tickTol {
-				ord.QueueAhead -= tradeSize
-				if ord.QueueAhead <= 0 {
-					filled = true
-				}
+				atTouch = true
 			}
 		} else if ord.Side == "SELL" && (tradeSide == 1 || tradePrice > ord.Price+tickTol) {
 			if tradePrice > ord.Price+tickTol {
 				// Market swept completely through our ask price level
-				filled = true
+				fillQty = ord.Size
 			} else if math.Abs(tradePrice-ord.Price) <= tickTol {
-				ord.QueueAhead -= tradeSize
-				if ord.QueueAhead <= 0 {
-					filled = true
-				}
+				atTouch = true
 			}
 		}
 
-		if filled {
-			e.executeMakerFillLocked(symbol, ord.Price, ord.Size, ord.Side, ord.EdgeBps, ord.Strategy)
-		} else {
+		if atTouch {
+			if ord.QueueAhead > left {
+				ord.QueueAhead -= left
+			} else {
+				reached := math.Min(ord.Size-ord.PendingFill, left-math.Max(0, ord.QueueAhead))
+				ord.QueueAhead = 0
+				left -= reached
+				ord.PendingFill += reached
+				fillQty = wholeContracts(ord.PendingFill, ord.Size, contract)
+			}
+		}
+		if fillQty > 0 {
+			e.executeMakerFillLocked(symbol, ord.Price, fillQty, ord.Side, ord.EdgeBps, ord.Strategy)
+			ord.Size -= fillQty
+			ord.PendingFill = math.Max(0, ord.PendingFill-fillQty)
+		}
+		if ord.Size > 1e-9 {
 			remaining = append(remaining, ord)
 		}
 	}
+	clear(orders[len(remaining):]) // drop stale pointers so filled orders can be collected
 	e.activeOrders[symbol] = remaining
 	e.mu.Unlock()
+}
+
+// wholeContracts returns how much of an order with pending reached volume can execute now: everything for
+// spot lots (contract 0) or a completed order, else whole contracts only.
+func wholeContracts(pending, size, contract float64) float64 {
+	if pending >= size-1e-9 {
+		return size
+	}
+	if contract <= 0 {
+		return pending
+	}
+	return math.Floor(pending/contract+1e-9) * contract
 }
 
 // evaluateQuotesAndGating calculates order book signals and maintains resting maker quotes.
@@ -2129,10 +2683,12 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 	var curBids [10]marketdata.PriceLevel
 	var curAsks [10]marketdata.PriceLevel
 	hasLiveBook := false
+	isL1Only := false
 
 	if e.stream != nil {
-		if book, hasBook := e.stream.GetL2Book(symbol); hasBook && book != nil && book.NumBids > 0 && book.NumAsks > 0 {
+		if book := &sm.bookBuf; e.stream.CopyL2Book(symbol, book) && book.NumBids > 0 && book.NumAsks > 0 {
 			hasLiveBook = true
+			isL1Only = book.NumBids <= 1 && book.NumAsks <= 1
 			b0 := book.Bids[0]
 			a0 := book.Asks[0]
 			bestBid = b0.Price
@@ -2254,6 +2810,7 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 		nHist := len(sm.MidHistory)
 		if nHist == 0 || now.Sub(sm.MidHistory[nHist-1].Time) >= 500*time.Millisecond {
 			sm.MidHistory = append(sm.MidHistory, MidPricePoint{Time: now, Mid: midPrice})
+			sm.MidRange.Push(now, midPrice)
 		}
 		cutoff20m := now.Add(-20 * time.Minute)
 		trimIdx := 0
@@ -2268,27 +2825,22 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 		t5m := now.Add(-5 * time.Minute)
 		t15m := now.Add(-15 * time.Minute)
 		var p1m, p5m, p15m float64
-		high15m := midPrice
-		low15m := midPrice
+		high15m, low15m := sm.MidRange.Range(cutoff20m, midPrice)
 
-		for i := len(sm.MidHistory) - 1; i >= 0; i-- {
-			pt := sm.MidHistory[i]
-			if pt.Mid > high15m {
-				high15m = pt.Mid
+		// MidHistory is strictly time-ordered (appends need now >= last+500ms), so
+		// lookback prices come from a binary search; the high/low range covers the
+		// whole retained window (20 minutes, despite its name).
+		hist := sm.MidHistory
+		lookback := func(t time.Time) float64 {
+			i := sort.Search(len(hist), func(j int) bool { return hist[j].Time.After(t) })
+			if i == 0 {
+				return 0
 			}
-			if pt.Mid < low15m {
-				low15m = pt.Mid
-			}
-			if p1m == 0 && !pt.Time.After(t1m) {
-				p1m = pt.Mid
-			}
-			if p5m == 0 && !pt.Time.After(t5m) {
-				p5m = pt.Mid
-			}
-			if p15m == 0 && !pt.Time.After(t15m) {
-				p15m = pt.Mid
-			}
+			return hist[i-1].Mid
 		}
+		p1m = lookback(t1m)
+		p5m = lookback(t5m)
+		p15m = lookback(t15m)
 
 		if p1m > 0 {
 			sm.Ret1mBps = (midPrice - p1m) / p1m * 1e4
@@ -2323,6 +2875,27 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 
 	// Per-symbol VPIN & Microstructure Circuit Breaker Check (Soft Quoting Gate)
 	liveVpin := sm.VpinCalc.VPIN()
+	if hasLiveBook {
+		if isL1Only {
+			// L1-only feeds (e.g. Coinbase ticker/L1) have 1 level and typical 5-10 bps spreads:
+			// disable depth_collapse_80pct on single-level books and keep an adaptive spread baseline >= 5 bps.
+			sm.CircuitBrk.DepthDropThreshold = 1.01
+			if sm.CircuitBrk.MedianSpread < 5.0 {
+				sm.CircuitBrk.MedianSpread = 5.0
+			}
+		} else {
+			sm.CircuitBrk.DepthDropThreshold = 0.80
+			if sm.CircuitBrk.LastTimeNs == 0 && spreadBps > 0 {
+				sm.CircuitBrk.MedianSpread = math.Max(1.0, spreadBps)
+			}
+		}
+		if spreadBps > 0 && spreadBps < 3.0*sm.CircuitBrk.MedianSpread {
+			sm.CircuitBrk.MedianSpread = 0.995*sm.CircuitBrk.MedianSpread + 0.005*math.Max(1.0, spreadBps)
+			if isL1Only && sm.CircuitBrk.MedianSpread < 5.0 {
+				sm.CircuitBrk.MedianSpread = 5.0
+			}
+		}
+	}
 	softGatePaused, _ := sm.CircuitBrk.CheckWithTime(spreadBps, top5Depth, liveVpin, now.UnixNano())
 	e.mu.Unlock()
 
@@ -2333,6 +2906,7 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 		currDD := e.state.MaxDrawdownPct
 		e.mu.RUnlock()
 		rState, rReason := e.riskSafeguard.OnTick(currEq, spreadBps, liveVpin, now)
+		e.riskState.Store(int32(rState))
 		if rState == StateTripped && currDD >= e.cfg.MaxDrawdownPct {
 			e.mu.Lock()
 			e.state.CircuitHalted = true
@@ -2353,6 +2927,25 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 		e.activeOrders[symbol] = nil
 		e.mu.Unlock()
 		return
+	}
+
+	// Negative-expectancy breaker (opt-in): when flat, stop opening new trades once the run's own closed
+	// trades show mean net bps < 0 even at the upper 95% bound. Open positions keep their normal exits.
+	if e.cfg.ExpectancyBreakerMinTrades > 0 {
+		e.mu.Lock()
+		pos := e.state.Positions[symbol]
+		flat := pos == nil || math.Abs(pos.Size) < 1e-8
+		if flat && e.state.Expectancy.NegativeEdgeConfirmed(e.cfg.ExpectancyBreakerMinTrades) {
+			if !e.state.ExpectancyBreakerOn {
+				e.state.ExpectancyBreakerOn = true
+				fmt.Printf("[EXPECTANCY] negative edge confirmed after %d trades (mean %.1f bps, upper95 %.1f bps): new entries stopped\n",
+					e.state.Expectancy.All.N, e.state.Expectancy.All.MeanBps, e.state.Expectancy.Upper95Bps)
+			}
+			e.activeOrders[symbol] = nil
+			e.mu.Unlock()
+			return
+		}
+		e.mu.Unlock()
 	}
 
 	// Check Macro Event Shield (Zero-cost economic release defense)
@@ -2385,7 +2978,8 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 		e.mu.Unlock()
 	}
 
-	// Populate full 16-feature microstructure vector for current tick
+	// Populate full 16-feature microstructure vector and snapshot risk state under e.mu.RLock
+	e.mu.RLock()
 	var x [common.FeatureCount]float64
 	x[0] = imbL1
 	x[1] = imbL5
@@ -2409,12 +3003,12 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 	if sm.HawkesEst != nil {
 		hkRatio = sm.HawkesEst.BranchingRatio()
 	}
-	e.mu.RLock()
+	atrBps := sm.AtrBps
 	peakEq := e.state.PeakEquity
 	currEq := e.state.Equity
 	isHalted := e.state.CircuitHalted
-	posSnapshot := make(map[string]float64)
-	marksSnapshot := make(map[string]float64)
+	posSnapshot := make(map[string]float64, len(e.state.Positions)+1)
+	marksSnapshot := make(map[string]float64, len(e.state.Positions)+1)
 	for s, p := range e.state.Positions {
 		if p != nil {
 			posSnapshot[s] = p.Size
@@ -2436,13 +3030,24 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 		sm.FundingTracker.UpdatePrices(perpRef, midPrice, now.UnixNano())
 		liveFundingAPR = sm.FundingTracker.AnnualizedAPR()
 	}
-
-	engineLatency := e.cfg.OrderLatency
-	if engineLatency <= 0 {
-		engineLatency = 120 * time.Millisecond
+	if e.cfg.SpotOnly || len(e.cfg.ContractSizes) > 0 {
+		// A spot cash account holds no perpetuals, so there is no funding to earn or pay;
+		// the cross-venue basis above must not be traded as if it were carry.
+		liveFundingAPR = 0.0
 	}
+
+	engineLatency := e.effectiveOrderLatency()
+	latMode := ""
 	if e.quantOrch != nil {
-		e.quantOrch.RecordLatencyUpdate(engineLatency, liveFundingAPR, now)
+		latMode = string(e.quantOrch.RecordLatencyUpdate(engineLatency, liveFundingAPR, now))
+	}
+	latProf := profileForMode(latMode)
+	e.mu.RLock()
+	goalLevMult := e.state.Goal.LeverageMultiplier
+	goalConvAdj := e.state.Goal.ConvictionAdjust
+	e.mu.RUnlock()
+	if goalLevMult <= 0 || goalLevMult > 1.0 {
+		goalLevMult = 1.0
 	}
 	if e.preTradeGuard != nil {
 		e.preTradeGuard.UpdatePortfolioState(currEq, peakEq, posSnapshot, marksSnapshot, now)
@@ -2466,21 +3071,54 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 	levState := e.leverageCtrl.Compute(spreadBps, liveVpin, hkRatio, ddPct, isHalted)
 
 	// Compute institutional volatility-targeted Fractional Kelly clip size and max symbol inventory cap
-	clipQty, maxInvQty := e.leverageCtrl.ComputeVolatilityKellySize(symbol, currEq, midPrice, sm.AtrBps, e.cfg.StopLossBps, len(e.cfg.Symbols))
-	if macroSt.LeverageMultiplier > 0 && macroSt.LeverageMultiplier < 1.0 {
+	clipQty, maxInvQty := e.leverageCtrl.ComputeVolatilityKellySize(symbol, currEq, midPrice, atrBps, e.cfg.StopLossBps, len(e.cfg.Symbols))
+	isFutures := len(e.cfg.ContractSizes) > 0 && !e.cfg.SpotOnly
+	if macroSt.LeverageMultiplier <= 0 {
+		clipQty, maxInvQty = 0, 0
+	} else if macroSt.LeverageMultiplier < 1.0 {
 		clipQty *= macroSt.LeverageMultiplier
 		maxInvQty *= macroSt.LeverageMultiplier
 	}
-	if currEq < 5.0 {
+	if isFutures {
+		// Leveraged futures account: size by risk at the stop, cap by leverage, whole contracts.
+		if macroSt.LeverageMultiplier > 0 {
+			clipQty, maxInvQty = e.applyFuturesSizing(symbol, currEq, midPrice, levState.EffectiveLeverage*goalLevMult, atrBps)
+			if macroSt.LeverageMultiplier < 1.0 {
+				if cs := e.contractSize(symbol); cs > 0 {
+					clipQty = math.Floor(clipQty*macroSt.LeverageMultiplier/cs+1e-9) * cs
+					maxInvQty = math.Floor(maxInvQty*macroSt.LeverageMultiplier/cs+1e-9) * cs
+				}
+			}
+		}
+		if clipQty <= 0 {
+			clipQty, maxInvQty = 0, 0
+		}
+	} else if macroSt.LeverageMultiplier <= 0 || currEq < 5.0 {
 		clipQty = 0
 		maxInvQty = 0
 	} else if clipQty <= 0 {
 		clipQty = 0.001
 		maxInvQty = 0.005
+	} else if goalLevMult < 1.0 {
+		// Spot has no leverage to add; the goal controller can only scale risk down.
+		clipQty *= goalLevMult
+		maxInvQty *= goalLevMult
 	}
 
 	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if !isFutures && clipQty > 0 && midPrice > 0 && currEq >= 5.05 && clipQty*midPrice < 5.05 {
+		if !e.cfg.SpotOnly || e.unencumberedSpotCashLocked(nil) >= 5.05 {
+			clipQty = 5.05 / midPrice
+			if maxInvQty < clipQty {
+				maxInvQty = clipQty
+			}
+		}
+	}
+
 	e.state.Leverage = levState
+	sm.LastMid = midPrice
 	pos := e.state.Positions[symbol]
 	currentInv := 0.0
 	if pos != nil {
@@ -2497,7 +3135,6 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 	} else {
 		sm.InventorySince = time.Time{}
 	}
-	e.mu.Unlock()
 
 	// Tribeca Institutional Dynamic Target Inventory (q*):
 	// Sized by directional alpha conviction and high funding carry APR.
@@ -2552,7 +3189,6 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 		}
 	}
 
-	e.mu.Lock()
 	var metaPred float64
 	if sm.HasPrevPreds {
 		metaPred, _ = sm.AdaHedge.UpdateAndCombine(tickRetBps, sm.PrevPreds, currPreds)
@@ -2592,7 +3228,6 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 			tcaPenaltyBps = math.Min(1.25, math.Abs(tcaSnap.MeanMarkout1sBps)*0.5)
 		}
 	}
-	e.mu.Unlock()
 
 	// Proportional inventory skew restoring force relative to institutional target q*:
 	// In Avellaneda-Stoikov, inventory risk scales with gamma * sigma^2.
@@ -2689,8 +3324,8 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 	}
 	zTotal := 0.18*zMom + 0.12*zLeadLag + 0.12*zMeta + 0.10*zOBI + 0.13*zMF + 0.20*zBlend + 0.15*zNews
 	convictionUp := 1.0 / (1.0 + math.Exp(-1.8*zTotal))
-	if sm.Conviction > 0 && math.Abs(sm.Conviction-0.50) > 1e-4 {
-		convictionUp = sm.Conviction
+	if sm.ConvictionOverride > 0 {
+		convictionUp = sm.ConvictionOverride
 	}
 	if convictionUp > 0.99 {
 		convictionUp = 0.99
@@ -2747,7 +3382,7 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 	if strings.HasSuffix(uSym, "USDC") {
 		symMultiplier *= 1.25
 	}
-	effectiveEntryBps := entrySpreadBps * symMultiplier
+	effectiveEntryBps := entrySpreadBps * symMultiplier * latProf.EntryOffsetMult
 	if sm.VolVarBps > 0.40 {
 		volScale := math.Min(2.5, math.Sqrt(sm.VolVarBps/0.40))
 		effectiveEntryBps *= volScale
@@ -2844,6 +3479,7 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 	peakPrice := 0.0
 	trailingStop := 0.0
 	holdSec := 0.0
+	forceExitReason := ""
 	if pos != nil {
 		peakPrice = pos.PeakPrice
 		trailingStop = pos.TrailingStop
@@ -2854,8 +3490,8 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 	// When holding open inventory, the closing quote guarantees net profitability
 	// after covering all round-trip maker fees (2 * MakerFeeBps).
 	// A dynamic exponential decay ratchet starts quoting at base target profit (default 50.0 bps)
-	// to capture swing momentum, then smoothly relaxes over holding time (30m half-life)
-	// towards guaranteed net profit floor (+25.0 bps net = 28.0 bps gross),
+	// to capture swing momentum, then smoothly relaxes over holding time (900 s e-fold, ~10.4 min half-life)
+	// towards the net floor max(6, TargetFloorFrac x base) bps (default 0.8 x 35 = 28 bps net),
 	// ensuring positions never get trapped during quiet consolidation while ALWAYS banking green profits.
 	// An exit is ONLY allowed below break-even if structural stop-loss or confirmed toxic flow triggers.
 	if pos != nil && math.Abs(pos.Size) > 1e-8 && pos.AvgEntryPrice > 0 {
@@ -2863,33 +3499,47 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 		if baseTargetProfitBps <= 0 {
 			baseTargetProfitBps = 50.0
 		}
-		if sm.VolVarBps > 0.40 {
-			baseTargetProfitBps *= math.Min(2.0, math.Sqrt(sm.VolVarBps/0.40))
-		}
+		baseTargetProfitBps *= latProf.TargetMult
 		stopLossBps := e.cfg.StopLossBps
 		if stopLossBps <= 0 {
 			stopLossBps = 60.0
 		}
+		if sm.VolVarBps > 0.40 {
+			// Scale target AND stop together so volatility never worsens the payoff ratio
+			volScale := math.Min(2.0, math.Sqrt(sm.VolVarBps/0.40))
+			baseTargetProfitBps *= volScale
+			stopLossBps *= volScale
+		}
 		roundTripFeeBps := 2.0 * e.makerFeeBps(symbol)
+		// Stop-based exits are taker orders: a breakeven stop must cover maker entry + taker exit + slippage
+		stopExitFeeBps := e.makerFeeBps(symbol) + e.cfg.TakerFeeBps + 1.0
 
-		minNetFloorBps := math.Max(6.0, baseTargetProfitBps*0.50)
+		floorFrac := e.cfg.TargetFloorFrac
+		if floorFrac <= 0 || floorFrac > 1 {
+			floorFrac = 0.80
+		}
+		minNetFloorBps := math.Max(6.0, baseTargetProfitBps*floorFrac)
 		targetProfitBps := minNetFloorBps
 		if !sm.InventorySince.IsZero() {
 			holdSec = now.Sub(sm.InventorySince).Seconds()
-			decayFactor := math.Exp(-holdSec / 900.0) // 15-minute half-life decay
+			decayFactor := math.Exp(-holdSec / 900.0) // 900s e-fold (~10.4 min half-life)
 			targetProfitBps = minNetFloorBps + (baseTargetProfitBps-minNetFloorBps)*decayFactor
 		} else {
 			targetProfitBps = baseTargetProfitBps
 		}
+
+		// Arm the breakeven lock near the target, not at a fixed level a bounce can reach without paying
+		breakevenLockBps := math.Max(stopExitFeeBps+6.0, 0.70*targetProfitBps)
+		timeStopSec := e.cfg.MaxHoldMinutes * 60.0
 
 		if pos.Size > 0 { // Holding LONG position
 			if peakPrice <= 0 || midPrice > peakPrice {
 				peakPrice = midPrice
 			}
 			gainBps := (peakPrice - pos.AvgEntryPrice) / pos.AvgEntryPrice * 1e4
-			// Stage 1: Breakeven lock-in after >= 25.0 bps gain
-			if gainBps >= 25.0 {
-				beStop := pos.AvgEntryPrice * (1.0 + (roundTripFeeBps+3.0)*1e-4)
+			// Stage 1: Breakeven lock-in once most of the take-profit distance is reached
+			if gainBps >= breakevenLockBps {
+				beStop := pos.AvgEntryPrice * (1.0 + (stopExitFeeBps+3.0)*1e-4)
 				if beStop > trailingStop {
 					trailingStop = beStop
 				}
@@ -2910,34 +3560,22 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 			// 1. Structural stop loss >= 60.0 bps
 			// 2. Confirmed toxic cascade (VPIN > 0.75 or Hawkes >= 0.85) with adverse drawdown > 25.0 bps
 			// 3. Decisive structural invalidation (Conviction < 0.38 && OBI < -0.25 && Ret5mBps < -10.0 bps)
+			// Defensive exits cross the spread as taker orders: a resting stop can sit unfilled
+			// while price falls through it, and a maker-priced stop overstated paper results.
 			if trailingStop > 0 && midPrice <= trailingStop {
-				if bestAsk > 0 {
-					targetAsk = bestAsk
-				} else {
-					targetAsk = midPrice
-				}
+				forceExitReason = "TRAILING_STOP"
 				sm.BidCooldownUntil = now.Add(30 * time.Second)
 			} else if adverseDrawdownBps > stopLossBps {
-				// Structural invalidation: stop-loss triggered to protect capital against sustained crashes
-				if bestAsk > 0 {
-					targetAsk = bestAsk
-				}
+				forceExitReason = "STOP_LOSS"
 				sm.BidCooldownUntil = now.Add(45 * time.Second)
 			} else if adverseDrawdownBps > 25.0 && ((sm.VpinCalc != nil && sm.VpinCalc.VPIN() > 0.75) || (sm.HawkesEst != nil && sm.HawkesEst.BranchingRatio() >= 0.85)) {
-				// Informed Toxic Cascade Defense: exit passively at touch only when order flow is demonstrably toxic
-				if bestAsk > 0 {
-					targetAsk = bestAsk
-				} else {
-					targetAsk = midPrice
-				}
+				forceExitReason = "TOXIC_FLOW"
 				sm.BidCooldownUntil = now.Add(45 * time.Second)
 			} else if adverseDrawdownBps > 20.0 && convictionUp < 0.38 && sm.OBI < -0.25 && sm.Ret5mBps < -10.0 {
-				// Decisive multi-horizon alpha invalidation (asymmetric hysteresis exit)
-				if bestAsk > 0 {
-					targetAsk = bestAsk
-				} else {
-					targetAsk = midPrice
-				}
+				forceExitReason = "ALPHA_INVALIDATION"
+				sm.BidCooldownUntil = now.Add(45 * time.Second)
+			} else if timeStopSec > 0 && holdSec > timeStopSec && adverseDrawdownBps > 0 {
+				forceExitReason = "TIME_STOP"
 				sm.BidCooldownUntil = now.Add(45 * time.Second)
 			} else {
 				// Normal market oscillation / swing holding: quote at or above minProfitAsk
@@ -2964,9 +3602,9 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 				peakPrice = midPrice
 			}
 			gainBps := (pos.AvgEntryPrice - peakPrice) / pos.AvgEntryPrice * 1e4
-			// Stage 1: Breakeven lock-in after >= 25.0 bps gain
-			if gainBps >= 25.0 {
-				beStop := pos.AvgEntryPrice * (1.0 - (roundTripFeeBps+3.0)*1e-4)
+			// Stage 1: Breakeven lock-in once most of the take-profit distance is reached
+			if gainBps >= breakevenLockBps {
+				beStop := pos.AvgEntryPrice * (1.0 - (stopExitFeeBps+3.0)*1e-4)
 				if trailingStop <= 0 || beStop < trailingStop {
 					trailingStop = beStop
 				}
@@ -2983,33 +3621,19 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 			adverseDrawdownBps := (midPrice - pos.AvgEntryPrice) / pos.AvgEntryPrice * 1e4
 
 			if trailingStop > 0 && midPrice >= trailingStop {
-				if bestBid > 0 {
-					targetBid = bestBid
-				} else {
-					targetBid = midPrice
-				}
+				forceExitReason = "TRAILING_STOP"
 				sm.AskCooldownUntil = now.Add(30 * time.Second)
 			} else if adverseDrawdownBps > stopLossBps {
-				// Structural invalidation: stop-loss triggered to protect capital
-				if bestBid > 0 {
-					targetBid = bestBid
-				}
+				forceExitReason = "STOP_LOSS"
 				sm.AskCooldownUntil = now.Add(45 * time.Second)
 			} else if adverseDrawdownBps > 25.0 && ((sm.VpinCalc != nil && sm.VpinCalc.VPIN() > 0.75) || (sm.HawkesEst != nil && sm.HawkesEst.BranchingRatio() >= 0.85)) {
-				// Informed Toxic Cascade Defense: exit passively at touch only when order flow is demonstrably toxic
-				if bestBid > 0 {
-					targetBid = bestBid
-				} else {
-					targetBid = midPrice
-				}
+				forceExitReason = "TOXIC_FLOW"
 				sm.AskCooldownUntil = now.Add(45 * time.Second)
 			} else if adverseDrawdownBps > 20.0 && convictionUp > 0.62 && sm.OBI > 0.25 && sm.Ret5mBps > 10.0 {
-				// Decisive multi-horizon alpha invalidation for short
-				if bestBid > 0 {
-					targetBid = bestBid
-				} else {
-					targetBid = midPrice
-				}
+				forceExitReason = "ALPHA_INVALIDATION"
+				sm.AskCooldownUntil = now.Add(45 * time.Second)
+			} else if timeStopSec > 0 && holdSec > timeStopSec && adverseDrawdownBps > 0 {
+				forceExitReason = "TIME_STOP"
 				sm.AskCooldownUntil = now.Add(45 * time.Second)
 			} else {
 				// Normal market oscillation / swing holding: cover at or below maxProfitBid
@@ -3043,7 +3667,7 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 	}
 
 	// Quantize to valid exchange price tick size per symbol
-	tick := symbolTickSize(symbol)
+	tick := e.tickSize(symbol)
 	targetBid = quantizePrice(targetBid, tick, false)
 	targetAsk = quantizePrice(targetAsk, tick, true)
 
@@ -3053,11 +3677,28 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 		targetBid = targetAsk - tick
 	}
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	if forceExitReason != "" {
+		if p := e.state.Positions[symbol]; p != nil && math.Abs(p.Size) > 1e-8 {
+			e.takerExitLocked(symbol, bestBid, bestAsk, midPrice, forceExitReason)
+			return
+		}
+	}
+
+	// Loss-streak cooldown: after a quiet period flat, clear the streak so the
+	// leakage circuit cannot deadlock (it otherwise only resets on a close).
+	if math.Abs(currentInv) < 1e-8 && sm.ConsecutiveLosses > 0 {
+		if sm.LastCloseAt.IsZero() {
+			sm.LastCloseAt = now // streak restored without a close time: start the cooldown now
+		} else if now.Sub(sm.LastCloseAt) > lossStreakCooldown {
+			sm.ConsecutiveLosses = 0
+			sm.ScalpingDisabled = false
+			sm.ScalpingDisabledReason = ""
+			sm.RecentPnlWindow = nil // otherwise the next close re-disables scalping at once
+		}
+	}
 
 	orders := e.activeOrders[symbol]
-	latency := e.cfg.OrderLatency
+	latency := engineLatency // measured once per tick
 	if latency <= 0 {
 		latency = 120 * time.Millisecond
 	}
@@ -3102,7 +3743,7 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 			continue
 		}
 		// In spot-only mode, if unencumbered cash is insufficient for resting BUY quote, cancel immediately
-		if e.cfg.SpotOnly && ord.Side == "BUY" && currentInv >= 0 && e.state.Cash < ord.Size*ord.Price {
+		if e.cfg.SpotOnly && ord.Side == "BUY" && currentInv >= 0 && e.unencumberedSpotCashLocked(ord) < ord.Size*ord.Price {
 			ord.CancelingUntil = now.Add(cancelLatency)
 			keptOrders = append(keptOrders, ord)
 			continue
@@ -3135,9 +3776,10 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 			keptOrders = append(keptOrders, ord)
 			continue
 		}
-		// Preserve FIFO queue priority: only cancel & replace if target price moved > 2.5 bps.
+		// Preserve FIFO queue priority: only cancel & replace if target price moved > cancelReplaceBps.
+		cancelReplaceBps := math.Max(2.5, feeFloorBps*1.05)
 		devBps := math.Abs(ord.Price-target) / target * 1e4
-		if devBps > 2.5 {
+		if devBps > cancelReplaceBps {
 			ord.CancelingUntil = now.Add(cancelLatency)
 			keptOrders = append(keptOrders, ord)
 			continue
@@ -3175,6 +3817,11 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 	} else if sm.OBI < -0.25 {
 		sellThreshold = 0.38
 	}
+	// Latency regime and goal-controller selectivity raise the bar for new entries
+	// (combined add capped so stacked adjustments cannot shut entries off entirely)
+	convAdd := math.Min(maxCombinedConvictionAdd, latProf.ConvictionAdd+goalConvAdj)
+	buyThreshold = math.Min(0.95, buyThreshold+convAdd)
+	sellThreshold = math.Max(0.05, sellThreshold-convAdd)
 
 	// Place resting BUY maker quote at the BACK of the real L1 queue
 	// If currently short (currentInv < 0), this is an inventory COVER order: unconditionally allowed!
@@ -3198,11 +3845,14 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 		if convictionUp < 0.40 {
 			allowBuy = false // Decisive bearish invalidation: never buy into confirmed downward momentum
 		}
+		if !e.trendEntryAllowed("BUY", now) {
+			allowBuy = false // Daily trend filter: new longs only while BTC closes above its SMA50
+		}
 		if sm.OBI < -0.20 && convictionUp < buyThreshold {
 			allowBuy = false // Order book collapse defense: thin bid depth requires >= 0.72 conviction
 		}
-		if currentInv > 0 && convictionUp < buyThreshold {
-			allowBuy = false // Position accumulation gate: adding to existing long requires >= buyThreshold
+		if convictionUp < buyThreshold {
+			allowBuy = false // Opening or adding to a long requires >= buyThreshold conviction
 		}
 		if currentInv == 0 && sm.ScalpingDisabled && convictionUp < 0.50 {
 			allowBuy = false // Patient swing mode: only open long in confirmed upward trend direction
@@ -3215,7 +3865,7 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 			allowBuy = false
 		}
 		// Spot-only cash account: buying requires having sufficient unencumbered cash!
-		if e.cfg.SpotOnly && e.state.Cash < buySize*targetBid {
+		if e.cfg.SpotOnly && e.unencumberedSpotCashLocked(nil) < buySize*targetBid {
 			allowBuy = false
 		}
 	}
@@ -3272,8 +3922,8 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 		sellSize = math.Abs(currentInv)
 	} else {
 		// Opening / accumulating short inventory
-		if e.cfg.SpotOnly {
-			// Spot-only cash account: naked shorting is strictly prohibited! Cannot sell if flat or short.
+		if e.cfg.SpotOnly || !e.trendEntryAllowed("SELL", now) {
+			// Spot-only cash account, or the long-or-flat daily trend filter: no opening shorts.
 			allowSell = false
 		} else {
 			// Binance minimum notional ($5.00 USDT) enforcement for opening short positions
@@ -3295,7 +3945,7 @@ func (e *DryRunEngine) evaluateQuotesAndGating(symbol string, midPrice float64, 
 			if sm.OBI > 0.20 && convictionUp > sellThreshold {
 				allowSell = false // Order book surge defense: thin ask depth requires <= 0.28 conviction
 			}
-			if currentInv < 0 && convictionUp > sellThreshold {
+			if convictionUp > sellThreshold {
 				allowSell = false // Position accumulation gate: adding to existing short requires <= sellThreshold
 			}
 			if currentInv == 0 && sm.ScalpingDisabled && convictionUp > 0.50 {
@@ -3468,7 +4118,7 @@ func (e *DryRunEngine) simulateMakerFill(symbol string, midPrice float64, qd com
 
 	side := "BUY"
 	orderPrice := midPrice - (qd.BidOffsetBps * midPrice * 1e-4)
-	effLev := 2.5
+	effLev := 1.0
 	if e.state.Leverage.EffectiveLeverage > 0 {
 		effLev = e.state.Leverage.EffectiveLeverage
 	}
@@ -3499,14 +4149,24 @@ func (e *DryRunEngine) executeMakerFillLocked(symbol string, orderPrice, qty flo
 	valUSDT := orderPrice * qty
 	feeUSDT := valUSDT * (e.makerFeeBps(symbol) * 1e-4)
 
+	if e.state.Positions == nil {
+		e.state.Positions = make(map[string]*Position)
+	}
 	pos := e.state.Positions[symbol]
+	if pos == nil {
+		pos = &Position{Symbol: symbol}
+		e.state.Positions[symbol] = pos
+	}
 	realizedPnL := 0.0
 	isClosing := false
 
+	prevSize := pos.Size
+	prevAbsSize := math.Abs(pos.Size)
+	closeQty := 0.0
 	if side == "BUY" {
 		if pos.Size < -1e-7 { // Closing short
 			isClosing = true
-			closeQty := math.Min(-pos.Size, qty)
+			closeQty = math.Min(-pos.Size, qty)
 			realizedPnL = closeQty * (pos.AvgEntryPrice - orderPrice)
 		}
 		newSize := pos.Size + qty
@@ -3533,7 +4193,7 @@ func (e *DryRunEngine) executeMakerFillLocked(symbol string, orderPrice, qty flo
 	} else {
 		if pos.Size > 1e-7 { // Closing long
 			isClosing = true
-			closeQty := math.Min(pos.Size, qty)
+			closeQty = math.Min(pos.Size, qty)
 			realizedPnL = closeQty * (orderPrice - pos.AvgEntryPrice)
 		}
 		newSize := pos.Size - qty
@@ -3563,6 +4223,22 @@ func (e *DryRunEngine) executeMakerFillLocked(symbol string, orderPrice, qty flo
 	netRealizedPnL := realizedPnL - feeUSDT
 	e.state.Cash += netRealizedPnL
 
+	// Round-trip PnL for win/loss classification also carries the entry fees of the closed quantity
+	roundTripPnL := netRealizedPnL
+	closeFee := feeUSDT * closeQty / qty
+	openFee := feeUSDT - closeFee
+	if isClosing && prevAbsSize > 0 {
+		entryShare := pos.EntryFeesUSDT * math.Min(1.0, closeQty/prevAbsSize)
+		pos.EntryFeesUSDT -= entryShare
+		roundTripPnL = (realizedPnL - closeFee) - entryShare
+	}
+	if math.Abs(pos.Size) < 1e-7 {
+		pos.EntryFeesUSDT = 0
+	}
+	if math.Abs(openFee) > 1e-12 && math.Abs(pos.Size) > 1e-7 { // negative on a rebate
+		pos.EntryFeesUSDT += openFee
+	}
+
 	pos.RealizedPnL += netRealizedPnL
 	pos.TotalTrades++
 	pos.MakerTrades++
@@ -3585,51 +4261,10 @@ func (e *DryRunEngine) executeMakerFillLocked(symbol string, orderPrice, qty flo
 	e.state.RealizedPnL += netRealizedPnL
 	e.state.TotalTrades++
 	if isClosing { // Round-trip closing fill
-		sm := e.symMicro[symbol]
-		if sm != nil {
-			if netRealizedPnL > 0 {
-				e.state.WinningTrades++
-				sm.ConsecutiveLosses = 0
-			} else {
-				e.state.LosingTrades++
-				sm.ConsecutiveLosses++
-			}
-			sm.RecentPnlWindow = append(sm.RecentPnlWindow, netRealizedPnL)
-			if len(sm.RecentPnlWindow) > 10 {
-				sm.RecentPnlWindow = sm.RecentPnlWindow[1:]
-			}
-
-			// Autonomous Scalping Viability Evaluation:
-			// If tight scalping is leaking money or suffering adverse markouts, stop scalping entirely
-			viable, reason := sm.EvaluateScalpingViability(e.tcaTracker)
-			if !viable {
-				if !sm.ScalpingDisabled {
-					sm.ScalpingDisabled = true
-					sm.ScalpingDisabledReason = reason
-					fmt.Printf("[SELF-IMPROVING] %s: Scalping disabled (%s) -> Transitioned to Patient Swing Liquidity Provision.\n", symbol, reason)
-				}
-				// Money leakage detected: trigger autonomous walk-forward backtest recalibration!
-				e.maybeTriggerAutoRecalibrationLocked(symbol)
-			} else if sm.ScalpingDisabled && sm.ConsecutiveLosses == 0 && (sm.VpinCalc == nil || sm.VpinCalc.VPIN() < 0.55) {
-				sm.ScalpingDisabled = false
-				sm.ScalpingDisabledReason = ""
-				fmt.Printf("[SELF-IMPROVING] %s: Market conditions normalized -> Resuming standard two-sided GLFT scalping.\n", symbol)
-			}
-		} else {
-			if netRealizedPnL > 0 {
-				e.state.WinningTrades++
-			} else {
-				e.state.LosingTrades++
-			}
-		}
+		e.recordCloseOutcomeLocked(symbol, roundTripPnL, closeQty*orderPrice, "MAKER_EXIT", true)
 	}
-
-	if closed := e.state.WinningTrades + e.state.LosingTrades; closed > 0 {
-		e.state.WinRate = float64(e.state.WinningTrades) / float64(closed) * 100.0
-	} else if e.state.TotalTrades > 0 {
-		e.state.WinRate = float64(e.state.WinningTrades) / float64(e.state.TotalTrades) * 100.0
-	}
-	e.updateTaxReservesLocked()
+	e.resetInventorySinceOnZeroOrFlipLocked(symbol, prevSize, pos.Size)
+	e.recomputeEquityLocked()
 
 	dataSource := e.state.DataSource
 	if dataSource == "" {
@@ -3657,20 +4292,78 @@ func (e *DryRunEngine) executeMakerFillLocked(symbol string, orderPrice, qty flo
 
 // simulateTakerFillLocked simulates an aggressive taker order. Caller must hold e.mu.
 func (e *DryRunEngine) simulateTakerFillLocked(symbol string, midPrice float64, alphaBps float64) {
+	if midPrice <= 0 {
+		return
+	}
 	side := "BUY"
-	effLev := 2.5
+	if alphaBps < 0 {
+		side = "SELL"
+	}
+	effLev := 1.0
 	if e.state.Leverage.EffectiveLeverage > 0 {
 		effLev = e.state.Leverage.EffectiveLeverage
 	}
 	qty := 0.005
-	if e.leverageCtrl != nil && midPrice > 0 {
+	maxInvQty := 0.0
+	sm := e.symMicro[strings.ToUpper(symbol)]
+	if e.leverageCtrl != nil {
 		qty = e.leverageCtrl.ComputeOrderSize(e.state.Equity, effLev*0.5, midPrice, len(e.cfg.Symbols))
+		atrBps := 35.0
+		if sm != nil && sm.AtrBps > 0 {
+			atrBps = sm.AtrBps
+		}
+		_, maxInvQty = e.leverageCtrl.ComputeVolatilityKellySize(symbol, e.state.Equity, midPrice, atrBps, e.cfg.StopLossBps, len(e.cfg.Symbols))
 	}
 	if qty <= 0 {
 		qty = 0.001
 	}
-	if alphaBps < 0 {
-		side = "SELL"
+
+	if e.state.Positions == nil {
+		e.state.Positions = make(map[string]*Position)
+	}
+	pos := e.state.Positions[symbol]
+	if pos == nil {
+		pos = &Position{Symbol: symbol}
+		e.state.Positions[symbol] = pos
+	}
+	prevSize := pos.Size
+	now := time.Now()
+
+	// Cooldown enforcement for opening/increasing exposure
+	if sm != nil {
+		if side == "BUY" && prevSize >= 0 && !sm.BidCooldownUntil.IsZero() && now.Before(sm.BidCooldownUntil) {
+			return
+		}
+		if side == "SELL" && prevSize <= 0 && !sm.AskCooldownUntil.IsZero() && now.Before(sm.AskCooldownUntil) {
+			return
+		}
+	}
+
+	// Spot-only & max inventory enforcement
+	if side == "SELL" {
+		if e.cfg.SpotOnly {
+			if prevSize <= 1e-7 {
+				return
+			}
+			if qty > prevSize {
+				qty = prevSize
+			}
+		} else if maxInvQty > 0 && prevSize-qty < -maxInvQty {
+			if prevSize <= -maxInvQty {
+				return
+			}
+			qty = prevSize + maxInvQty
+		}
+	} else {
+		if maxInvQty > 0 && prevSize+qty > maxInvQty {
+			if prevSize >= maxInvQty {
+				return
+			}
+			qty = maxInvQty - prevSize
+		}
+	}
+	if qty <= 1e-7 {
+		return
 	}
 
 	// Kyle's lambda slippage: slippage = lambda * sqrt(order_volume)
@@ -3681,16 +4374,51 @@ func (e *DryRunEngine) simulateTakerFillLocked(symbol string, midPrice float64, 
 	}
 
 	valUSDT := execPrice * qty
+	if e.cfg.SpotOnly && side == "BUY" && prevSize >= 0 && e.unencumberedSpotCashLocked(nil) < valUSDT {
+		return
+	}
+	if e.preTradeGuard != nil {
+		posMap := make(map[string]float64, len(e.state.Positions))
+		markMap := make(map[string]float64, len(e.state.Positions))
+		for s, p := range e.state.Positions {
+			if p != nil {
+				posMap[s] = p.Size
+				if p.MarkPrice > 0 {
+					markMap[s] = p.MarkPrice
+				} else {
+					markMap[s] = midPrice
+				}
+			}
+		}
+		if markMap[symbol] <= 0 {
+			markMap[symbol] = midPrice
+		}
+		e.preTradeGuard.UpdatePortfolioState(e.state.Equity, e.state.PeakEquity, posMap, markMap, now)
+
+		isReduce := (side == "BUY" && prevSize < -1e-7 && qty <= -prevSize+1e-7) || (side == "SELL" && prevSize > 1e-7 && qty <= prevSize+1e-7)
+		ordReq := guardrails.OrderRequest{
+			Symbol:       symbol,
+			Side:         side,
+			Price:        execPrice,
+			Quantity:     qty,
+			IsReduceOnly: isReduce,
+		}
+		if err := e.preTradeGuard.ValidateOrder(ordReq, midPrice, midPrice, now); err != nil {
+			return
+		}
+	}
+
 	feeUSDT := valUSDT * (e.cfg.TakerFeeBps * 1e-4)
 
-	pos := e.state.Positions[symbol]
+	prevAbsSize := math.Abs(prevSize)
 	realizedPnL := 0.0
 	isClosing := false
+	closeQty := 0.0
 
 	if side == "BUY" {
 		if pos.Size < -1e-7 {
 			isClosing = true
-			closeQty := math.Min(-pos.Size, qty)
+			closeQty = math.Min(-pos.Size, qty)
 			realizedPnL = closeQty * (pos.AvgEntryPrice - execPrice)
 		}
 		newSize := pos.Size + qty
@@ -3717,7 +4445,7 @@ func (e *DryRunEngine) simulateTakerFillLocked(symbol string, midPrice float64, 
 	} else {
 		if pos.Size > 1e-7 {
 			isClosing = true
-			closeQty := math.Min(pos.Size, qty)
+			closeQty = math.Min(pos.Size, qty)
 			realizedPnL = closeQty * (execPrice - pos.AvgEntryPrice)
 		}
 		newSize := pos.Size - qty
@@ -3746,6 +4474,24 @@ func (e *DryRunEngine) simulateTakerFillLocked(symbol string, midPrice float64, 
 	netRealizedPnL := realizedPnL - feeUSDT
 	e.state.Cash += netRealizedPnL
 
+	roundTripPnL := netRealizedPnL
+	closeFee := 0.0
+	if qty > 0 {
+		closeFee = feeUSDT * closeQty / qty
+	}
+	openFee := feeUSDT - closeFee
+	if isClosing && prevAbsSize > 0 {
+		entryShare := pos.EntryFeesUSDT * math.Min(1.0, closeQty/prevAbsSize)
+		pos.EntryFeesUSDT -= entryShare
+		roundTripPnL = (realizedPnL - closeFee) - entryShare
+	}
+	if math.Abs(pos.Size) < 1e-7 {
+		pos.EntryFeesUSDT = 0
+	}
+	if math.Abs(openFee) > 1e-12 && math.Abs(pos.Size) > 1e-7 { // negative on a rebate
+		pos.EntryFeesUSDT += openFee
+	}
+
 	pos.RealizedPnL += netRealizedPnL
 	pos.TotalTrades++
 	pos.TakerTrades++
@@ -3764,19 +4510,10 @@ func (e *DryRunEngine) simulateTakerFillLocked(symbol string, midPrice float64, 
 	e.state.RealizedPnL += netRealizedPnL
 	e.state.TotalTrades++
 	if isClosing {
-		if netRealizedPnL > 0 {
-			e.state.WinningTrades++
-		} else {
-			e.state.LosingTrades++
-		}
+		e.recordCloseOutcomeLocked(symbol, roundTripPnL, closeQty*execPrice, "TAKER_FILL", true)
 	}
-
-	if closed := e.state.WinningTrades + e.state.LosingTrades; closed > 0 {
-		e.state.WinRate = float64(e.state.WinningTrades) / float64(closed) * 100.0
-	} else if e.state.TotalTrades > 0 {
-		e.state.WinRate = float64(e.state.WinningTrades) / float64(e.state.TotalTrades) * 100.0
-	}
-	e.updateTaxReservesLocked()
+	e.resetInventorySinceOnZeroOrFlipLocked(symbol, prevSize, pos.Size)
+	e.recomputeEquityLocked()
 
 	dataSource := e.state.DataSource
 	if dataSource == "" {
@@ -3802,7 +4539,33 @@ func (e *DryRunEngine) simulateTakerFillLocked(symbol string, midPrice float64, 
 	e.appendTradeRecord(rec)
 }
 
+// unencumberedSpotCashLocked returns available cash in SpotOnly mode after subtracting
+// open long cost basis across all positions and resting (non-canceling) BUY order notionals
+// (optionally excluding excludeOrd). Caller must hold e.mu.
+func (e *DryRunEngine) unencumberedSpotCashLocked(excludeOrd *ActiveMakerOrder) float64 {
+	avail := e.state.Cash
+	for _, p := range e.state.Positions {
+		if p != nil && p.Size > 1e-8 && p.AvgEntryPrice > 0 {
+			avail -= p.Size * p.AvgEntryPrice
+		}
+	}
+	for _, ords := range e.activeOrders {
+		for _, o := range ords {
+			if o == nil || o == excludeOrd || !o.CancelingUntil.IsZero() {
+				continue
+			}
+			if o.Side == "BUY" && o.Size > 0 && o.Price > 0 {
+				avail -= o.Size * o.Price
+			}
+		}
+	}
+	return avail
+}
+
 func (e *DryRunEngine) appendTradeRecord(rec TradeRecord) {
+	e.state.LastJournalSeq++
+	rec.JournalSeq = e.state.LastJournalSeq
+
 	if len(e.recentFills) >= 30 {
 		e.recentFills = e.recentFills[1:]
 	}
@@ -3814,10 +4577,16 @@ func (e *DryRunEngine) appendTradeRecord(rec TradeRecord) {
 		if err == nil {
 			select {
 			case e.journalCh <- append(line, '\n'):
+				if !rec.Timestamp.IsZero() {
+					e.state.LastJournalTimestamp = rec.Timestamp
+				}
 			default:
 				// Buffer full fallback: drop non-critical journal line to preserve event-loop latency
+				e.journalDropped.Add(1)
 			}
 		}
+	} else if !rec.Timestamp.IsZero() {
+		e.state.LastJournalTimestamp = rec.Timestamp
 	}
 }
 
@@ -3842,6 +4611,14 @@ func (e *DryRunEngine) TCAMarkout() *TCAMarkoutTracker {
 }
 
 // symbolTickSize returns the exchange price tick size for a given instrument.
+// tickSize returns the venue price tick for symbol, preferring configured overrides.
+func (e *DryRunEngine) tickSize(symbol string) float64 {
+	if t, ok := e.cfg.TickSizes[strings.ToUpper(symbol)]; ok && t > 0 {
+		return t
+	}
+	return symbolTickSize(symbol)
+}
+
 func symbolTickSize(symbol string) float64 {
 	u := strings.ToUpper(symbol)
 	switch {

@@ -4,6 +4,7 @@ After=network.target
 Wants=network.target
 
 [Service]
+NoNewPrivileges=true
 Type=simple
 User=root
 ExecStart=/home/everett/PiQuant/piquant-live/scripts/wifi-watchdog.sh wlan0

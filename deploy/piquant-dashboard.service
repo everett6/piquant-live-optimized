@@ -2,12 +2,14 @@
 Description=PiQuant Dashboard & Telemetry Service (Raspberry Pi 3B)
 After=network-online.target avahi-daemon.service
 Wants=network-online.target
-Documentation=https://github.com/everett6/PiQuant
+Documentation=https://github.com/everett6/piquant-live
 
 [Service]
 Type=simple
 User=piquant
 Group=piquant
+Environment=PIQUANT_DATA_DIR=/var/lib/piquant/data
+Environment=PIQUANT_LOG_DIR=/var/log/piquant
 WorkingDirectory=/var/lib/piquant
 ExecStart=/usr/local/bin/piquant dashboard --addr :8080 --data /var/lib/piquant/data --log-dir /var/log/piquant --secrets-dir /etc/piquant
 Restart=always
@@ -22,7 +24,8 @@ CPUQuota=85%
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/var/lib/piquant /var/log/piquant /etc/piquant
+ReadWritePaths=/var/lib/piquant /var/log/piquant
+ReadOnlyPaths=/etc/piquant
 PrivateTmp=true
 
 [Install]

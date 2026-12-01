@@ -15,11 +15,11 @@ func TestLiveDryRunExecutesTrades(t *testing.T) {
 	}
 
 	tempDir := t.TempDir()
-	paperCfg := DefaultDryRunConfig(tempDir)
+	paperCfg := testDryRunConfig(tempDir)
 	paperCfg.OrderLatency = 50 * time.Millisecond
 
 	ring := engine.NewSPSCRing(8192)
-	streamCfg := DefaultStreamConfig()
+	streamCfg := testStreamConfig()
 	streamCfg.EnableFallback = false // Strict live Binance feed only
 
 	ingestor := NewMarketStreamIngestor(streamCfg, ring)

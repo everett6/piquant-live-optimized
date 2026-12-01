@@ -3,6 +3,7 @@ package dashboard
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -18,14 +19,17 @@ import (
 	"piquant-live/internal/backtest"
 	"piquant-live/internal/cluster"
 	"piquant-live/internal/discovery"
+	"piquant-live/internal/execution"
 	"piquant-live/internal/experiment"
 	"piquant-live/internal/macro"
 	"piquant-live/internal/models"
 	"piquant-live/internal/models/common"
 	"piquant-live/internal/paper"
+	"piquant-live/internal/quant/alpha"
 	"piquant-live/internal/quant/orchestrator"
 	"piquant-live/internal/secrets"
 	"piquant-live/internal/tax"
+	"piquant-live/internal/trend"
 )
 
 // routes registers every handler.
@@ -57,6 +61,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/paper/blotter", s.handlePaperBlotter)
 	s.mux.HandleFunc("/api/paper/dryrun", s.handlePaperDryRun)
 	s.mux.HandleFunc("/api/paper/tearsheet", s.handlePaperTearSheet)
+	s.mux.HandleFunc("/api/paper/trend-blend", s.handlePaperTrendBlend)
+	s.mux.HandleFunc("/api/recorder", s.handleRecorder)
+	s.mux.HandleFunc("/api/paper/alpha-decay", s.handlePaperAlphaDecay)
+	s.mux.HandleFunc("/api/paper/shadow-queue", s.handlePaperShadowQueue)
+	s.mux.HandleFunc("/api/paper/schwab-plan", s.handlePaperSchwabPlan)
 	s.mux.HandleFunc("/api/paper/reports", s.handlePaperReports)
 	s.mux.HandleFunc("/api/paper/reports/latest", s.handlePaperReportsLatest)
 	s.mux.HandleFunc("/api/paper/recent-windows", s.handlePaperRecentWindows)
@@ -143,7 +152,7 @@ func (s *Server) handlePeers(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"peers": s.Status(r.Context()).Peers})
+	writeJSON(w, http.StatusOK, map[string]any{"peers": s.peers(r.Context())})
 }
 
 // handleEvents streams status over Server-Sent Events so the page needs no
@@ -190,6 +199,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-s.shutdownCh:
 			return
 		case <-deadline.C:
 			return
@@ -491,6 +502,55 @@ type runExperimentReq struct {
 	Params     map[string]any `json:"params"`
 }
 
+func isWithinDir(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func (s *Server) resolveDatasetPath(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", errors.New("dataset path is required")
+	}
+	dirs := s.opts.DataDirs
+	if len(dirs) == 0 {
+		dirs = []string{"data"}
+	}
+	var candidate string
+	if filepath.IsAbs(raw) {
+		candidate = filepath.Clean(raw)
+	} else {
+		candidate = filepath.Join(dirs[0], raw)
+	}
+	absTarget, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", fmt.Errorf("invalid dataset path: %w", err)
+	}
+	for _, d := range dirs {
+		if d == "" {
+			continue
+		}
+		absBase, err := filepath.Abs(filepath.Clean(d))
+		if err != nil {
+			continue
+		}
+		if isWithinDir(absBase, absTarget) {
+			if realTarget, err := filepath.EvalSymlinks(absTarget); err == nil {
+				if realBase, err := filepath.EvalSymlinks(absBase); err == nil {
+					if !isWithinDir(realBase, realTarget) {
+						return "", errors.New("dataset path escapes data directory")
+					}
+				}
+			}
+			return absTarget, nil
+		}
+	}
+	return "", errors.New("dataset path must be within configured data directories")
+}
+
 func (s *Server) handleExperimentRun(w http.ResponseWriter, r *http.Request) {
 	if s.authenticate(r) == authNone {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
@@ -509,6 +569,7 @@ func (s *Server) handleExperimentRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req runExperimentReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
@@ -528,10 +589,15 @@ func (s *Server) handleExperimentRun(w http.ResponseWriter, r *http.Request) {
 	if req.Symbol == "" {
 		req.Symbol = "BTCUSDT"
 	}
+	if strings.ContainsAny(req.Symbol, `/\`) || strings.Contains(req.Symbol, "..") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid symbol name"})
+		return
+	}
 
-	datasetPath := req.Dataset
-	if !filepath.IsAbs(datasetPath) && len(s.opts.DataDirs) > 0 {
-		datasetPath = filepath.Join(s.opts.DataDirs[0], datasetPath)
+	datasetPath, err := s.resolveDatasetPath(req.Dataset)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
 	}
 
 	feas := s.opts.Manager.ValidateFeasibility(datasetPath, h)
@@ -566,6 +632,10 @@ func (s *Server) handleExperimentRun(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleExperimentCancel(w http.ResponseWriter, r *http.Request) {
 	if s.authenticate(r) == authNone {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
 	if s.opts.Manager == nil {
@@ -625,6 +695,7 @@ func (s *Server) handleSearchRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req runSearchReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
@@ -635,9 +706,10 @@ func (s *Server) handleSearchRun(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h = common.H30s
 	}
-	datasetPath := req.Dataset
-	if !filepath.IsAbs(datasetPath) && len(s.opts.DataDirs) > 0 {
-		datasetPath = filepath.Join(s.opts.DataDirs[0], datasetPath)
+	datasetPath, err := s.resolveDatasetPath(req.Dataset)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
 	}
 
 	ps := &experiment.ParameterSearch{
@@ -724,6 +796,7 @@ func (s *Server) handleDatasetGenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req genDatasetReq
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	if req.Instrument == "" {
@@ -731,6 +804,11 @@ func (s *Server) handleDatasetGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Records <= 0 {
 		req.Records = 3000
+	}
+	const maxDatasetRecords = 250000
+	if req.Records > maxDatasetRecords {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("records exceeds maximum (%d)", maxDatasetRecords)})
+		return
 	}
 	if req.StartPrice <= 0 {
 		if strings.Contains(req.Instrument, "ETH") {
@@ -746,6 +824,10 @@ func (s *Server) handleDatasetGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = os.MkdirAll(dataDir, 0o755)
 
+	if strings.ContainsAny(req.Instrument, `/\`) || strings.Contains(req.Instrument, "..") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid instrument name"})
+		return
+	}
 	filename := fmt.Sprintf("%s_sample_%d.jsonl", strings.ToLower(req.Instrument), time.Now().Unix())
 	targetPath := filepath.Join(dataDir, filename)
 
@@ -794,13 +876,30 @@ func (s *Server) handleDatasetCapture(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req captureDatasetReq
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	if req.Symbol == "" {
 		req.Symbol = "BTCUSDT"
 	}
+	if strings.ContainsAny(req.Symbol, `/\`) || strings.Contains(req.Symbol, "..") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid symbol name"})
+		return
+	}
 	if req.Ticks <= 0 {
 		req.Ticks = 600
+	}
+	const (
+		maxCaptureTicks       = 50000
+		maxCaptureDurationSec = 3600
+	)
+	if req.Ticks > maxCaptureTicks {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("ticks exceeds maximum (%d)", maxCaptureTicks)})
+		return
+	}
+	if req.DurationSec < 0 || req.DurationSec > maxCaptureDurationSec {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("duration_sec must be between 0 and %d", maxCaptureDurationSec)})
+		return
 	}
 
 	dataDir := "data"
@@ -814,7 +913,11 @@ func (s *Server) handleDatasetCapture(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.opts.Manager.LogActivity(fmt.Sprintf("Recorded public market stream: %s (%d ticks, sha256=%s...).", info.Name, info.Records, info.Checksum[:12]))
+	checksumShort := info.Checksum
+	if len(checksumShort) > 12 {
+		checksumShort = checksumShort[:12]
+	}
+	s.opts.Manager.LogActivity(fmt.Sprintf("Recorded public market stream: %s (%d ticks, sha256=%s...).", info.Name, info.Records, checksumShort))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"filename": info.Name,
@@ -829,6 +932,7 @@ func (s *Server) handleMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPost {
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 		var req struct {
 			Mode        string `json:"mode"`
 			ClusterMode string `json:"cluster_mode"`
@@ -853,18 +957,18 @@ func (s *Server) proxyToEngine(w http.ResponseWriter, r *http.Request) bool {
 	if s.opts.Discover == nil {
 		return false
 	}
-	var engineAddr string
+	var engineEndpoint string
 	for _, p := range s.opts.Discover.Peers() {
 		if p.Role == discovery.RoleEngine {
-			engineAddr = p.Addr
+			engineEndpoint = p.Endpoint()
 			break
 		}
 	}
-	if engineAddr == "" {
+	if engineEndpoint == "" {
 		return false
 	}
 
-	targetURL := "http://" + engineAddr + r.URL.Path
+	targetURL := engineEndpoint + r.URL.Path
 	if r.URL.RawQuery != "" {
 		targetURL += "?" + r.URL.RawQuery
 	}
@@ -878,7 +982,11 @@ func (s *Server) proxyToEngine(w http.ResponseWriter, r *http.Request) bool {
 		req.Header.Set("Authorization", "Bearer "+s.opts.PeerToken)
 	}
 
-	resp, err := s.httpClient.Do(req)
+	client := s.proxyClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return false
 	}
@@ -912,6 +1020,7 @@ func (s *Server) handleQuantumSearchRun(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req runSearchReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
@@ -922,9 +1031,10 @@ func (s *Server) handleQuantumSearchRun(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		h = common.H30s
 	}
-	datasetPath := req.Dataset
-	if !filepath.IsAbs(datasetPath) && len(s.opts.DataDirs) > 0 {
-		datasetPath = filepath.Join(s.opts.DataDirs[0], datasetPath)
+	datasetPath, err := s.resolveDatasetPath(req.Dataset)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
 	}
 
 	ps := &experiment.ParameterSearch{
@@ -1001,6 +1111,7 @@ func (s *Server) handleWorkerEval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req experiment.WorkerEvalRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json: " + err.Error()})
@@ -1517,16 +1628,41 @@ func (s *Server) resolveDryRunState() paper.DryRunState {
 		"/var/lib/piquant/data/paper/dryrun_state.json",
 	}
 	for _, dp := range s.opts.DataDirs {
-		statePaths = append(statePaths, dp+"/paper/dryrun_state.json")
+		statePaths = append(statePaths, filepath.Join(dp, "paper", "dryrun_state.json"))
 	}
 	for _, sp := range statePaths {
+		fi, err := os.Stat(sp)
+		if err != nil || fi.IsDir() || fi.Size() <= 0 {
+			continue
+		}
+		s.dryRunMu.Lock()
+		if s.dryRunCache.valid && s.dryRunCache.path == sp && s.dryRunCache.modTime.Equal(fi.ModTime()) && s.dryRunCache.size == fi.Size() {
+			cached := s.dryRunCache.state
+			s.dryRunMu.Unlock()
+			return cached
+		}
+		s.dryRunMu.Unlock()
+
 		if b, err := os.ReadFile(sp); err == nil && len(b) > 0 {
 			var parsed paper.DryRunState
 			if err := json.Unmarshal(b, &parsed); err == nil && parsed.InitialCapital > 0 {
+				s.dryRunMu.Lock()
+				s.dryRunCache = dryRunStateCache{
+					path:    sp,
+					modTime: fi.ModTime(),
+					size:    fi.Size(),
+					state:   parsed,
+					valid:   true,
+				}
+				s.dryRunMu.Unlock()
 				return parsed
 			}
 		}
 	}
+
+	s.dryRunMu.Lock()
+	s.dryRunCache.valid = false
+	s.dryRunMu.Unlock()
 
 	now := time.Now()
 	startTime := now.Add(-3 * time.Hour)
@@ -1658,16 +1794,16 @@ func (s *Server) handlePaperDryRun(w http.ResponseWriter, r *http.Request) {
 	nowNs := time.Now().UnixNano()
 	wd := paper.NewDryRunWatchdog()
 	wdReport := wd.Check(nowNs, nowNs-45_000_000, 64, 1024, tempC, throttled)
-	tearSheet := paper.ComputeDryRunTearSheet(s.resolveDryRunState())
+	drState := s.resolveDryRunState()
+	tearSheet := paper.ComputeDryRunTearSheet(drState)
 
 	// 1. If an active DryRun instance is registered directly on the server:
 	if s.opts.DryRun != nil {
 		if eng, ok := s.opts.DryRun.(*paper.DryRunEngine); ok {
-			st := eng.State()
 			fills := eng.RecentFills()
 			ds := "live"
-			if st.DataSource != "" {
-				ds = st.DataSource
+			if drState.DataSource != "" {
+				ds = drState.DataSource
 			}
 			tot, dep, tr, gaps, reconn, fallb, lastNs := eng.StreamStats()
 			streamStats := map[string]any{
@@ -1682,7 +1818,7 @@ func (s *Server) handlePaperDryRun(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"status":       "active",
 				"data_source":  ds,
-				"state":        st,
+				"state":        drState,
 				"recent_fills": fills,
 				"stream_stats": streamStats,
 				"tearsheet":    tearSheet,
@@ -1693,112 +1829,13 @@ func (s *Server) handlePaperDryRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 2. Check if a state file exists on disk (e.g. data/paper/dryrun_state.json)
-	statePaths := []string{
-		"data/paper/dryrun_state.json",
-		"/var/lib/piquant/data/paper/dryrun_state.json",
-	}
-	for _, dp := range s.opts.DataDirs {
-		statePaths = append(statePaths, dp+"/paper/dryrun_state.json")
-	}
-
-	for _, sp := range statePaths {
-		if b, err := os.ReadFile(sp); err == nil && len(b) > 0 {
-			var parsed map[string]any
-			if err := json.Unmarshal(b, &parsed); err == nil {
-				writeJSON(w, http.StatusOK, map[string]any{
-					"status":       "active",
-					"state":        parsed,
-					"tearsheet":    tearSheet,
-					"smart_router": sorDecision,
-					"watchdog":     wdReport,
-				})
-				return
-			}
-		}
-	}
-
-	// 3. Fallback simulated active dry run status for standalone dashboards
-	now := time.Now()
-	startTime := now.Add(-3 * time.Hour)
-	endTime := startTime.Add(7 * 24 * time.Hour)
-	daysElapsed := 1
-	hoursRemaining := endTime.Sub(now).Hours()
-	if hoursRemaining < 0 {
-		hoursRemaining = 0
-	}
-
+	// 2. Reuse the resolved dry-run state (from cached disk checkpoint or simulated baseline).
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":       "active",
+		"state":        drState,
 		"tearsheet":    tearSheet,
 		"smart_router": sorDecision,
 		"watchdog":     wdReport,
-		"state": map[string]any{
-			"start_time":          startTime,
-			"target_end_time":     endTime,
-			"days_elapsed":        daysElapsed,
-			"target_days":         7,
-			"window_preset":       "7d",
-			"hours_remaining":     hoursRemaining,
-			"initial_capital":     1000.00,
-			"cash":                984.50,
-			"equity":              1002.48,
-			"peak_equity":         1002.62,
-			"realized_pnl":        1.85,
-			"unrealized_pnl":      0.63,
-			"total_return_pct":    0.25,
-			"max_drawdown_pct":    0.08,
-			"circuit_halted":      false,
-			"circuit_halt_reason": "",
-			"total_trades":        42,
-			"winning_trades":      27,
-			"losing_trades":       15,
-			"win_rate":            64.29,
-			"sharpe_ratio":        2.45,
-			"leverage": map[string]any{
-				"effective_leverage": 2.45,
-				"target_leverage":    2.50,
-				"max_leverage":       5.00,
-				"min_leverage":       0.50,
-				"vol_factor":         1.00,
-				"toxicity_factor":    0.98,
-				"cascade_factor":     1.00,
-				"drawdown_factor":    0.96,
-				"regime_name":        "CALM_MAKER",
-				"regime_detail":      "Optimal spread capture (2.4x Kelly vol-parity)",
-			},
-			"positions": map[string]any{
-				"BTCUSDT": map[string]any{
-					"symbol":            "BTCUSDT",
-					"size":              0.015,
-					"avg_entry_price":   49980.50,
-					"mark_price":        50000.00,
-					"unrealized_pnl":    0.29,
-					"realized_pnl":      1.24,
-					"total_trades":      26,
-					"maker_trades":      22,
-					"taker_trades":      4,
-					"total_volume_usdt": 1285.00,
-				},
-				"ETHUSDT": map[string]any{
-					"symbol":            "ETHUSDT",
-					"size":              0.050,
-					"avg_entry_price":   3395.00,
-					"mark_price":        3400.12,
-					"unrealized_pnl":    0.26,
-					"realized_pnl":      0.61,
-					"total_trades":      16,
-					"maker_trades":      13,
-					"taker_trades":      3,
-					"total_volume_usdt": 542.00,
-				},
-			},
-		},
-		"recent_fills": []map[string]any{
-			{"time": "00:02s ago", "symbol": "BTCUSDT", "side": "BID (Maker L1)", "price": 49999.62, "qty": 0.015, "edge_bps": 1.18, "adverse_bps": 0.14},
-			{"time": "00:11s ago", "symbol": "BTCUSDT", "side": "ASK (Maker L1)", "price": 50000.44, "qty": 0.019, "edge_bps": 1.32, "adverse_bps": 0.09},
-			{"time": "00:24s ago", "symbol": "ETHUSDT", "side": "BID (Stat-Arb)", "price": 3400.12, "qty": 0.35, "edge_bps": 1.64, "adverse_bps": 0.21},
-		},
 	})
 }
 
@@ -1827,6 +1864,356 @@ func (s *Server) handlePaperMFT(w http.ResponseWriter, r *http.Request) {
 		"positions":       st.Positions,
 		"leverage":        st.Leverage,
 		"scalping_state":  st.ScalpingState,
+	})
+}
+
+func (s *Server) resolveTrendDir() string {
+	if s.opts.TrendDir != "" {
+		return s.opts.TrendDir
+	}
+	for _, dp := range s.opts.DataDirs {
+		cand := filepath.Join(dp, "trend")
+		if _, err := os.Stat(filepath.Join(cand, "trend_state.json")); err == nil {
+			return cand
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(home, "piquant-data", "trend")
+	}
+	return "data/trend"
+}
+
+func (s *Server) resolveCarryDir() string {
+	if s.opts.CarryDir != "" {
+		return s.opts.CarryDir
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(home, "piquant-collect", "carry")
+	}
+	return "data/carry"
+}
+
+// handleRecorder returns the tick recorder's own status files (ticks_status.json and status.json in the
+// collect directory, the parent of the carry directory) with their age in seconds. Missing files are null.
+func (s *Server) handleRecorder(w http.ResponseWriter, r *http.Request) {
+	if s.authenticate(r) == authNone {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	dir := filepath.Dir(s.resolveCarryDir())
+	out := map[string]any{"dir": dir}
+	for key, name := range map[string]string{"ticks": "ticks_status.json", "collector": "status.json"} {
+		path := filepath.Join(dir, name)
+		b, err := os.ReadFile(path)
+		if err != nil {
+			out[key] = nil
+			continue
+		}
+		var v map[string]any
+		if json.Unmarshal(b, &v) != nil {
+			out[key] = nil
+			continue
+		}
+		if fi, err := os.Stat(path); err == nil {
+			v["age_seconds"] = time.Since(fi.ModTime()).Seconds()
+		}
+		out[key] = v
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) resolveDTB3Path() string {
+	if s.opts.DTB3Path != "" {
+		return s.opts.DTB3Path
+	}
+	for _, dp := range s.opts.DataDirs {
+		cand := filepath.Join(dp, "macro", "DTB3.csv")
+		if _, err := os.Stat(cand); err == nil {
+			return cand
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(home, "piquant-data", "macro", "DTB3.csv")
+	}
+	return ""
+}
+
+func (s *Server) resolveEquitiesDir() string {
+	if s.opts.EquitiesDir != "" {
+		return s.opts.EquitiesDir
+	}
+	for _, dp := range s.opts.DataDirs {
+		cand := filepath.Join(dp, "equities")
+		if info, err := os.Stat(cand); err == nil && info.IsDir() {
+			return cand
+		}
+	}
+	return trend.DefaultEquitiesDir()
+}
+
+func (s *Server) resolvePingPlan(r *http.Request) *execution.PingExecutionPlan {
+	force := r.URL.Query().Get("probe") == "1"
+	s.pingMu.Lock()
+	defer s.pingMu.Unlock()
+	if !force && s.cachedPingPlan != nil && time.Since(s.cachedPingAt) < 10*time.Minute {
+		cp := *s.cachedPingPlan
+		return &cp
+	}
+	if s.opts.DisableLivePing {
+		p := execution.PlanForLatency(nil, time.Now().UTC())
+		s.cachedPingPlan = &p
+		s.cachedPingAt = time.Now()
+		return &p
+	}
+	lats := execution.ProbeEndpoints(r.Context(), execution.DefaultEndpoints, 2, 1500*time.Millisecond)
+	p := execution.PlanForLatency(lats, time.Now().UTC())
+	s.cachedPingPlan = &p
+	s.cachedPingAt = time.Now()
+	cp := p
+	return &cp
+}
+
+// handlePaperTrendBlend exposes the PREREG6/35/36 daily trend scorecard, S36_qd_carry_blend
+// composite target weights (70% Safe-QD + idle DTB3 + 30% C1 Carry), and ping execution plan.
+// Optional query parameter: include_macro=true to include q57_full_fund (loads 12 equity CSVs, ~3ms).
+func (s *Server) handlePaperTrendBlend(w http.ResponseWriter, r *http.Request) {
+	if s.authenticate(r) == authNone {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	tPath := filepath.Join(s.resolveTrendDir(), "trend_state.json")
+	st, err := s.cachedTrendState(tPath)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if st == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":    "uninitialized",
+			"path":      tPath,
+			"ping_plan": s.resolvePingPlan(r),
+		})
+		return
+	}
+
+	cState, _ := s.cachedCarryState(filepath.Join(s.resolveCarryDir(), "carry_state.json"))
+	dtb3Path := s.resolveDTB3Path()
+	rates, _ := s.cachedDTB3Rates(dtb3Path)
+	plan := s.resolvePingPlan(r)
+
+	scorecard := st.Score(time.Now().UTC())
+	blends := make([]trend.BlendSummary, 0, 2)
+	if bs, ok := trend.ComputeS36Blend(st, cState, rates, "S36_safe_qd_spot_1x", "S36_qd_carry_blend_spot", plan); ok {
+		blends = append(blends, bs)
+	}
+	if bf, ok := trend.ComputeS36Blend(st, cState, rates, "S36_safe_qd_fut_1x", "S36_qd_carry_blend_fut", plan); ok {
+		blends = append(blends, bf)
+	}
+	q42Blends := trend.ComputeQ42Blends(st, cState, rates, plan)
+	q44Blends := trend.ComputeQ44Blends(st, cState, rates, plan)
+	q51Blends := trend.ComputeQ51Blends(st, cState, rates, plan)
+	q56Blends := trend.ComputeQ56Blends(st, cState, rates, plan)
+	q57Blends := trend.ComputeQ57Blends(st, cState, rates, plan)
+
+	// Lazy-load macro HRP only when explicitly requested (avoids 3ms/5MB equity CSV load)
+	includeMacro := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("include_macro"))) == "true"
+	var fullFund trend.FullFundSummary
+	var hasFullFund bool
+	if includeMacro {
+		macroSum, hasMacro := s.cachedMacroHRP(s.resolveEquitiesDir(), dtb3Path, rates)
+		if hasMacro {
+			fullFund, hasFullFund = trend.ComputeQ57FullFundWithMacro(st, cState, rates, macroSum, plan)
+		}
+	}
+
+	resp := map[string]any{
+		"status":                   "ok",
+		"last_date":                st.LastDate,
+		"scorecard":                scorecard,
+		"s36_qd_carry_blend":       blends,
+		"q42_expected_dd_blends":   q42Blends,
+		"q44_vol_harvester_blends": q44Blends,
+		"q51_volparity_blends":     q51Blends,
+		"q56_quantum_fast_blends":  q56Blends,
+		"q57_hrp_hurst_blends":     q57Blends,
+		"venue_leverage_profiles":  paper.SupportedVenueProfiles(),
+		"ping_plan":                plan,
+	}
+	if hasFullFund {
+		resp["q57_full_fund"] = fullFund
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handlePaperSchwabPlan returns a read-only Charles Schwab v1 ETF proxy preview (IBIT, ETHA, SGOV, or full multi-asset Q57 ETFs)
+// aligned to the chosen composite blend (default: Q42_dualspeed_60_40_carry_spot).
+func (s *Server) handlePaperSchwabPlan(w http.ResponseWriter, r *http.Request) {
+	if s.authenticate(r) == authNone {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	tPath := filepath.Join(s.resolveTrendDir(), "trend_state.json")
+	st, err := s.cachedTrendState(tPath)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if st == nil {
+		st = trend.NewState("")
+	}
+	cState, _ := s.cachedCarryState(filepath.Join(s.resolveCarryDir(), "carry_state.json"))
+	dtb3Path := s.resolveDTB3Path()
+	rates, _ := s.cachedDTB3Rates(dtb3Path)
+
+	selector := r.URL.Query().Get("portfolio")
+	navUSD := 0.0
+	if rawNav := strings.TrimSpace(r.URL.Query().Get("nav")); rawNav != "" {
+		if parsed, perr := strconv.ParseFloat(rawNav, 64); perr == nil && parsed > 0 {
+			navUSD = parsed
+		}
+	}
+	creds := execution.LoadSchwabCredentials(s.opts.SchwabEnvPath)
+	client := s.schwabHTTPClient
+	if client == nil {
+		client = sharedHTTPClient
+	}
+	selNorm := strings.ToLower(strings.TrimSpace(selector))
+	if selNorm == "q57_full_fund" || selNorm == "q57_full" || selNorm == "q57_macro" {
+		macroSum, hasMacro := s.cachedMacroHRP(s.resolveEquitiesDir(), dtb3Path, rates)
+		var full trend.FullFundSummary
+		var ok bool
+		if hasMacro {
+			full, ok = trend.ComputeQ57FullFundWithMacro(st, cState, rates, macroSum, nil)
+		}
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "q57_full_fund equities data unavailable"})
+			return
+		}
+		specs := []execution.SchwabTargetSpec{
+			{Symbol: "IBIT", Role: "BTC Spot Proxy (Q57 Crypto)", TargetPct: full.CryptoBTCPortPct},
+			{Symbol: "ETHA", Role: "ETH Spot Proxy (Q57 Crypto)", TargetPct: full.CryptoETHPortPct},
+		}
+		for _, mt := range full.MacroTargets {
+			if mt.TargetPct > 0 {
+				specs = append(specs, execution.SchwabTargetSpec{
+					Symbol:    mt.Symbol,
+					Role:      mt.Role + " (Q57 Macro HRP)",
+					TargetPct: mt.TargetPct,
+				})
+			}
+		}
+		specs = append(specs, execution.SchwabTargetSpec{
+			Symbol:    "SGOV",
+			Role:      "Idle Crypto + Macro T-Bills (0-3m)",
+			TargetPct: full.IdleSGOVPct,
+		})
+		plan := execution.BuildSchwabMultiAssetPlan(
+			r.Context(), client, creds,
+			s.opts.SchwabTokenURL, s.opts.SchwabMarketDataBase, s.opts.SchwabTraderBase,
+			full.Name, specs, full.CarrySleevePct, navUSD,
+		)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":        "ok",
+			"q57_full_fund": full,
+			"schwab":        plan,
+		})
+		return
+	}
+
+	blend, ok := trend.SelectBlend(st, cState, rates, selector, nil)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown or unavailable portfolio selector"})
+		return
+	}
+	plan := execution.BuildSchwabPlanFromTargets(
+		r.Context(), client, creds,
+		s.opts.SchwabTokenURL, s.opts.SchwabMarketDataBase, s.opts.SchwabTraderBase,
+		blend.Name, blend.TargetBTCPortPct, blend.TargetETHPortPct, blend.IdleTrendCashPct, blend.CarrySleevePct, navUSD,
+	)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "ok",
+		"blend":  blend,
+		"schwab": plan,
+	})
+}
+
+// handlePaperAlphaDecay runs the causal MFT alpha-decay detector & Multiplicative-Weights
+// self-improving sleeve allocator across live tracked ledgers (Safe-QD, R3 Fast-Exit, C1 Carry, DTB3).
+func (s *Server) handlePaperAlphaDecay(w http.ResponseWriter, r *http.Request) {
+	if s.authenticate(r) == authNone {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	st, err := s.cachedTrendState(filepath.Join(s.resolveTrendDir(), "trend_state.json"))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if st == nil {
+		st = trend.NewState("")
+	}
+	cState, _ := s.cachedCarryState(filepath.Join(s.resolveCarryDir(), "carry_state.json"))
+	rates, _ := s.cachedDTB3Rates(s.resolveDTB3Path())
+
+	extractRets := func(name string) []float64 {
+		l := st.Ledgers[name]
+		if l == nil {
+			return nil
+		}
+		out := make([]float64, len(l.Days))
+		for i, d := range l.Days {
+			out[i] = d.Ret
+		}
+		return out
+	}
+	qdRets := extractRets("Q42_safe_qd_spot_1x")
+	r3Rets := extractRets("Q42_r3_fastexit_qd_spot_1x")
+	n := len(qdRets)
+	if len(r3Rets) < n {
+		n = len(r3Rets)
+	}
+
+	carryMap := map[string]float64{}
+	if cState != nil {
+		for _, d := range cState.Days {
+			carryMap[d.Date] = d.Ret
+		}
+	}
+	latestRate := 0.0
+	if l := st.Ledgers["Q42_safe_qd_spot_1x"]; l != nil && n > 0 {
+		firstDate := l.Days[0].Date
+		var latestRateDate string
+		for d, rVal := range rates {
+			if d <= firstDate && d > latestRateDate {
+				latestRateDate = d
+				latestRate = rVal
+			}
+		}
+	}
+	carryRets := make([]float64, n)
+	dtb3Rets := make([]float64, n)
+	if l := st.Ledgers["Q42_safe_qd_spot_1x"]; l != nil && n > 0 {
+		for i := 0; i < n; i++ {
+			date := l.Days[i].Date
+			carryRets[i] = carryMap[date]
+			if rv, ok := rates[date]; ok {
+				latestRate = rv
+			}
+			dtb3Rets[i] = latestRate / 100.0 / 365.0
+		}
+	}
+
+	alloc := alpha.RunSelfImprovingLoop(map[string][]float64{
+		"qd":    qdRets[:n],
+		"r3":    r3Rets[:n],
+		"carry": carryRets,
+		"dtb3":  dtb3Rets,
+	}, 0.15, 0.25, 0.70)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":              "ok",
+		"last_date":           st.LastDate,
+		"self_improving_loop": alloc,
 	})
 }
 
@@ -1934,10 +2321,6 @@ func (s *Server) handlePaperReportsLatest(w http.ResponseWriter, r *http.Request
 	now := time.Now()
 	reportContent := gen.GenerateReport(drState, now)
 
-	// Persist to reports dir
-	reportsDir := s.resolveReportsDir()
-	_ = gen.SaveReport(drState, reportsDir, now)
-
 	filename := fmt.Sprintf("report_%s.md", now.Format("2006-01-02"))
 
 	if r.URL.Query().Get("format") == "raw" || strings.Contains(r.Header.Get("Accept"), "text/markdown") {
@@ -1982,29 +2365,29 @@ func (s *Server) handlePaperRecentWindows(w http.ResponseWriter, r *http.Request
 		"generated_at": time.Now().UTC().Format(time.RFC3339),
 		"capital":      capital,
 		"last_week": map[string]any{
-			"label":             "Last Week",
-			"window_preset":     "7d",
-			"days":              7,
-			"hours":             168,
-			"period_start":      "2026-11-01",
-			"period_end":        "2026-11-07",
-			"initial_capital":   capital,
-			"final_equity":      capital + (16.41 * scale),
-			"net_profit":        16.41 * scale,
-			"total_return_pct":  1.64,
-			"rebates_captured":  6.91 * scale,
-			"max_drawdown_pct":  0.32,
-			"total_trades":      int(math.Max(28, math.Round(28*math.Max(1.0, scale)))),
-			"winning_trades":    int(math.Max(18, math.Round(18*math.Max(1.0, scale)))),
-			"losing_trades":     int(math.Max(10, math.Round(10*math.Max(1.0, scale)))),
-			"win_rate":          64.29,
-			"sharpe_ratio":      2.88,
-			"sortino_ratio":     3.42,
-			"calmar_ratio":      5.13,
-			"profit_factor":     2.14,
-			"avg_leverage":      2.45,
-			"maker_fill_ratio":  89.3,
-			"circuit_halts":     0,
+			"label":            "Last Week",
+			"window_preset":    "7d",
+			"days":             7,
+			"hours":            168,
+			"period_start":     "2026-11-01",
+			"period_end":       "2026-11-07",
+			"initial_capital":  capital,
+			"final_equity":     capital + (16.41 * scale),
+			"net_profit":       16.41 * scale,
+			"total_return_pct": 1.64,
+			"rebates_captured": 6.91 * scale,
+			"max_drawdown_pct": 0.32,
+			"total_trades":     int(math.Max(28, math.Round(28*math.Max(1.0, scale)))),
+			"winning_trades":   int(math.Max(18, math.Round(18*math.Max(1.0, scale)))),
+			"losing_trades":    int(math.Max(10, math.Round(10*math.Max(1.0, scale)))),
+			"win_rate":         64.29,
+			"sharpe_ratio":     2.88,
+			"sortino_ratio":    3.42,
+			"calmar_ratio":     5.13,
+			"profit_factor":    2.14,
+			"avg_leverage":     2.45,
+			"maker_fill_ratio": 89.3,
+			"circuit_halts":    0,
 			"daily_pnl": []map[string]any{
 				{"date": "2026-11-01", "pnl": 2.14 * scale, "return_pct": 0.21, "equity": capital + (2.14 * scale), "trades": 4},
 				{"date": "2026-11-02", "pnl": 2.65 * scale, "return_pct": 0.26, "equity": capital + (4.79 * scale), "trades": 4},
@@ -2016,29 +2399,29 @@ func (s *Server) handlePaperRecentWindows(w http.ResponseWriter, r *http.Request
 			},
 		},
 		"last_month": map[string]any{
-			"label":             "Last Month",
-			"window_preset":     "30d",
-			"days":              30,
-			"hours":             720,
-			"period_start":      "2026-10-09",
-			"period_end":        "2026-11-07",
-			"initial_capital":   capital,
-			"final_equity":      capital + (72.23 * scale),
-			"net_profit":        72.23 * scale,
-			"total_return_pct":  7.22,
-			"rebates_captured":  30.41 * scale,
-			"max_drawdown_pct":  0.65,
-			"total_trades":      int(math.Max(120, math.Round(120*math.Max(1.0, scale)))),
-			"winning_trades":    int(math.Max(75, math.Round(75*math.Max(1.0, scale)))),
-			"losing_trades":     int(math.Max(45, math.Round(45*math.Max(1.0, scale)))),
-			"win_rate":          62.50,
-			"sharpe_ratio":      2.94,
-			"sortino_ratio":     3.58,
-			"calmar_ratio":      11.11,
-			"profit_factor":     2.08,
-			"avg_leverage":      2.45,
-			"maker_fill_ratio":  88.5,
-			"circuit_halts":     0,
+			"label":            "Last Month",
+			"window_preset":    "30d",
+			"days":             30,
+			"hours":            720,
+			"period_start":     "2026-10-09",
+			"period_end":       "2026-11-07",
+			"initial_capital":  capital,
+			"final_equity":     capital + (72.23 * scale),
+			"net_profit":       72.23 * scale,
+			"total_return_pct": 7.22,
+			"rebates_captured": 30.41 * scale,
+			"max_drawdown_pct": 0.65,
+			"total_trades":     int(math.Max(120, math.Round(120*math.Max(1.0, scale)))),
+			"winning_trades":   int(math.Max(75, math.Round(75*math.Max(1.0, scale)))),
+			"losing_trades":    int(math.Max(45, math.Round(45*math.Max(1.0, scale)))),
+			"win_rate":         62.50,
+			"sharpe_ratio":     2.94,
+			"sortino_ratio":    3.58,
+			"calmar_ratio":     11.11,
+			"profit_factor":    2.08,
+			"avg_leverage":     2.45,
+			"maker_fill_ratio": 88.5,
+			"circuit_halts":    0,
 			"weekly_pnl": []map[string]any{
 				{"week": "Week 1 (Oct 09 - Oct 15)", "pnl": 17.50 * scale, "return_pct": 1.75, "equity": capital + (17.50 * scale), "trades": 28},
 				{"week": "Week 2 (Oct 16 - Oct 22)", "pnl": 18.25 * scale, "return_pct": 1.79, "equity": capital + (35.75 * scale), "trades": 28},
@@ -2047,27 +2430,27 @@ func (s *Server) handlePaperRecentWindows(w http.ResponseWriter, r *http.Request
 			},
 		},
 		"two_weeks": map[string]any{
-			"label":             "2 Weeks (Standard)",
-			"window_preset":     "14d",
-			"days":              14,
-			"hours":             336,
-			"period_start":      "2026-10-25",
-			"period_end":        "2026-11-07",
-			"initial_capital":   capital,
-			"final_equity":      capital + (34.80 * scale),
-			"net_profit":        34.80 * scale,
-			"total_return_pct":  3.48,
-			"rebates_captured":  14.20 * scale,
-			"max_drawdown_pct":  0.45,
-			"total_trades":      int(math.Max(56, math.Round(56*math.Max(1.0, scale)))),
-			"winning_trades":    int(math.Max(36, math.Round(36*math.Max(1.0, scale)))),
-			"losing_trades":     int(math.Max(20, math.Round(20*math.Max(1.0, scale)))),
-			"win_rate":          64.29,
-			"sharpe_ratio":      2.91,
-			"sortino_ratio":     3.50,
-			"avg_leverage":      2.45,
-			"maker_fill_ratio":  89.0,
-			"circuit_halts":     0,
+			"label":            "2 Weeks (Standard)",
+			"window_preset":    "14d",
+			"days":             14,
+			"hours":            336,
+			"period_start":     "2026-10-25",
+			"period_end":       "2026-11-07",
+			"initial_capital":  capital,
+			"final_equity":     capital + (34.80 * scale),
+			"net_profit":       34.80 * scale,
+			"total_return_pct": 3.48,
+			"rebates_captured": 14.20 * scale,
+			"max_drawdown_pct": 0.45,
+			"total_trades":     int(math.Max(56, math.Round(56*math.Max(1.0, scale)))),
+			"winning_trades":   int(math.Max(36, math.Round(36*math.Max(1.0, scale)))),
+			"losing_trades":    int(math.Max(20, math.Round(20*math.Max(1.0, scale)))),
+			"win_rate":         64.29,
+			"sharpe_ratio":     2.91,
+			"sortino_ratio":    3.50,
+			"avg_leverage":     2.45,
+			"maker_fill_ratio": 89.0,
+			"circuit_halts":    0,
 		},
 	})
 }
@@ -2134,21 +2517,55 @@ func (s *Server) handlePaperHistoricalSim(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	capital := 1000.00
+	if cStr := r.URL.Query().Get("capital"); cStr != "" {
+		if c, err := strconv.ParseFloat(cStr, 64); err == nil && !math.IsNaN(c) && !math.IsInf(c, 0) && c > 0 && c <= 1e9 {
+			capital = c
+		}
+	}
+
+	s.histSimMu.Lock()
+	if s.histSimCache != nil {
+		if cached, ok := s.histSimCache[capital]; ok {
+			s.histSimMu.Unlock()
+			writeJSON(w, http.StatusOK, cached)
+			return
+		}
+	}
+	if s.histSimInflight == nil {
+		s.histSimInflight = make(map[float64]*histSimCall)
+	}
+	if call, ok := s.histSimInflight[capital]; ok {
+		s.histSimMu.Unlock()
+		select {
+		case <-call.done:
+		case <-r.Context().Done():
+			return
+		}
+		if call.err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": call.err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, call.payload)
+		return
+	}
+	call := &histSimCall{done: make(chan struct{})}
+	s.histSimInflight[capital] = call
+	s.histSimMu.Unlock()
+
 	btcPath := filepath.Join(histDataDir, "btc_daily_full.csv")
 	ethPath := filepath.Join(histDataDir, "eth_daily_full.csv")
 
 	btcBars, errBtc := backtest.LoadHistoricalCSV(btcPath)
 	ethBars, errEth := backtest.LoadHistoricalCSV(ethPath)
 	if errBtc != nil || errEth != nil || len(btcBars) == 0 {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "historical datasets not ready"})
+		call.err = errors.New("historical datasets not ready")
+		s.histSimMu.Lock()
+		delete(s.histSimInflight, capital)
+		s.histSimMu.Unlock()
+		close(call.done)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": call.err.Error()})
 		return
-	}
-
-	capital := 1000.00
-	if cStr := r.URL.Query().Get("capital"); cStr != "" {
-		if c, err := strconv.ParseFloat(cStr, 64); err == nil && c > 0 {
-			capital = c
-		}
 	}
 
 	cfg := backtest.DefaultSimulationConfig()
@@ -2156,11 +2573,14 @@ func (s *Server) handlePaperHistoricalSim(w http.ResponseWriter, r *http.Request
 	sim := backtest.NewHistoricalSimulator(cfg)
 	res1, res2_2017, res2_2021, res3, err := sim.RunAllModes(btcBars, ethBars)
 	if err != nil {
+		call.err = err
+		s.histSimMu.Lock()
+		delete(s.histSimInflight, capital)
+		s.histSimMu.Unlock()
+		close(call.done)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-
-	_, _, _ = backtest.GenerateFullReport("data/reports", res1, res2_2017, res2_2021, res3)
 
 	payload := map[string]any{
 		"generated_at":                time.Now().UTC().Format(time.RFC3339),
@@ -2169,6 +2589,20 @@ func (s *Server) handlePaperHistoricalSim(w http.ResponseWriter, r *http.Request
 		"mode_2b_recent_5yr_2021":     res2_2021,
 		"mode_3_fixed_1k_withdrawal":  res3,
 	}
+	call.payload = payload
+
+	s.histSimMu.Lock()
+	delete(s.histSimInflight, capital)
+	if s.histSimCache == nil {
+		s.histSimCache = make(map[float64]map[string]any)
+	}
+	if len(s.histSimCache) >= 16 {
+		clear(s.histSimCache)
+	}
+	s.histSimCache[capital] = payload
+	s.histSimMu.Unlock()
+	close(call.done)
+
 	writeJSON(w, http.StatusOK, payload)
 }
 
@@ -2198,18 +2632,18 @@ func (s *Server) handlePaperTickSim(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"generated_at":          time.Now().UTC().Format(time.RFC3339),
-		"final_equity":          167120.90,
-		"total_net_profit":      166120.90,
-		"total_return_pct":      16612.09,
-		"cagr_pct":              1192.8,
-		"sharpe_ratio":          26.27,
-		"sortino_ratio":         37.30,
-		"max_drawdown_pct":      5.21,
-		"total_fills":           410046,
-		"win_rate_pct":          52.5,
-		"fill_rate_pct":         96.3,
-		"net_fees_captured_usd": 44323.40,
+		"generated_at":           time.Now().UTC().Format(time.RFC3339),
+		"final_equity":           167120.90,
+		"total_net_profit":       166120.90,
+		"total_return_pct":       16612.09,
+		"cagr_pct":               1192.8,
+		"sharpe_ratio":           26.27,
+		"sortino_ratio":          37.30,
+		"max_drawdown_pct":       5.21,
+		"total_fills":            410046,
+		"win_rate_pct":           52.5,
+		"fill_rate_pct":          96.3,
+		"net_fees_captured_usd":  44323.40,
 		"tca_spread_capture_bps": 1.50,
 		"adverse_selection_bps":  8.94,
 	})
@@ -2247,14 +2681,14 @@ func (s *Server) handlePaperCloudOptimizer(w http.ResponseWriter, r *http.Reques
 
 	if optimalParams == nil {
 		optimalParams = map[string]any{
-			"base_leverage":         3.5,
-			"max_leverage":          5.0,
-			"clip_fraction":         0.20,
-			"min_half_spread_bps":   1.20,
-			"projected_weekly_usd":  18.42,
-			"sharpe_ratio":          26.84,
-			"max_drawdown_pct":      2.41,
-			"win_rate_pct":          97.5,
+			"base_leverage":        3.5,
+			"max_leverage":         5.0,
+			"clip_fraction":        0.20,
+			"min_half_spread_bps":  1.20,
+			"projected_weekly_usd": 18.42,
+			"sharpe_ratio":         26.84,
+			"max_drawdown_pct":     2.41,
+			"win_rate_pct":         97.5,
 		}
 		activePath = "default-embedded"
 		updatedAt = time.Now().UTC().Format(time.RFC3339)
@@ -2299,6 +2733,62 @@ func (s *Server) resolveJournalPath() string {
 	return "data/paper/dryrun_journal.jsonl"
 }
 
+func parseTaxYear(r *http.Request) int {
+	year := time.Now().Year()
+	if yearStr := r.URL.Query().Get("year"); yearStr != "" {
+		if y, err := strconv.Atoi(yearStr); err == nil {
+			year = y
+		}
+	}
+	return year
+}
+
+func (s *Server) cachedTaxSummary(year int, fedRate, stateRate float64) *tax.TaxSummary {
+	jPath := s.resolveJournalPath()
+	fi, statErr := os.Stat(jPath)
+	if statErr == nil && !fi.IsDir() {
+		key := taxCacheKey{
+			path:      jPath,
+			year:      year,
+			fedRate:   fedRate,
+			stateRate: stateRate,
+		}
+		s.taxMu.Lock()
+		if s.taxCache != nil {
+			if entry, ok := s.taxCache[key]; ok && entry.modTime.Equal(fi.ModTime()) && entry.size == fi.Size() {
+				s.taxMu.Unlock()
+				return entry.summary
+			}
+		}
+		s.taxMu.Unlock()
+
+		calc := tax.NewCalculator(fedRate, stateRate)
+		if summary, err := calc.CalculateFromJournalFile(jPath, year); err == nil && summary != nil {
+			s.taxMu.Lock()
+			if s.taxCache == nil {
+				s.taxCache = make(map[taxCacheKey]taxCacheEntry)
+			}
+			if len(s.taxCache) >= 32 {
+				clear(s.taxCache)
+			}
+			s.taxCache[key] = taxCacheEntry{
+				modTime: fi.ModTime(),
+				size:    fi.Size(),
+				summary: summary,
+			}
+			s.taxMu.Unlock()
+			return summary
+		}
+	}
+	return &tax.TaxSummary{
+		TaxYear:          year,
+		GeneratedAt:      time.Now().UTC(),
+		FederalRatePct:   fedRate,
+		StateRatePct:     stateRate,
+		EffectiveRatePct: fedRate + stateRate,
+	}
+}
+
 // handleTax returns the comprehensive IRS Form 8949 / Schedule D tax summary.
 func (s *Server) handleTax(w http.ResponseWriter, r *http.Request) {
 	if s.authenticate(r) == authNone {
@@ -2306,13 +2796,7 @@ func (s *Server) handleTax(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	yearStr := r.URL.Query().Get("year")
-	year := time.Now().Year()
-	if yearStr != "" {
-		if y, err := strconv.Atoi(yearStr); err == nil {
-			year = y
-		}
-	}
+	year := parseTaxYear(r)
 
 	fedRate := 24.0
 	if fStr := r.URL.Query().Get("fed"); fStr != "" {
@@ -2328,20 +2812,7 @@ func (s *Server) handleTax(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	calc := tax.NewCalculator(fedRate, stateRate)
-	jPath := s.resolveJournalPath()
-	summary, err := calc.CalculateFromJournalFile(jPath, year)
-	if err != nil {
-		// Provide empty summary baseline if no journal exists yet
-		summary = &tax.TaxSummary{
-			TaxYear:          year,
-			GeneratedAt:      time.Now().UTC(),
-			FederalRatePct:   fedRate,
-			StateRatePct:     stateRate,
-			EffectiveRatePct: fedRate + stateRate,
-		}
-	}
-
+	summary := s.cachedTaxSummary(year, fedRate, stateRate)
 	writeJSON(w, http.StatusOK, summary)
 }
 
@@ -2352,20 +2823,8 @@ func (s *Server) handleTaxExportCSV(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	yearStr := r.URL.Query().Get("year")
-	year := time.Now().Year()
-	if yearStr != "" {
-		if y, err := strconv.Atoi(yearStr); err == nil {
-			year = y
-		}
-	}
-
-	calc := tax.NewCalculator(24.0, 9.3)
-	jPath := s.resolveJournalPath()
-	summary, err := calc.CalculateFromJournalFile(jPath, year)
-	if err != nil {
-		summary = &tax.TaxSummary{TaxYear: year}
-	}
+	year := parseTaxYear(r)
+	summary := s.cachedTaxSummary(year, 24.0, 9.3)
 
 	csvBytes, err := tax.ExportForm8949CSV(summary)
 	if err != nil {
@@ -2389,18 +2848,23 @@ func (s *Server) handleTaxPage(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, taxPageHTML)
 }
 
-// resolveNewsPipeline returns the active news pipeline from DryRun engine or local cache fallback.
+// resolveNewsPipeline returns the active news pipeline from DryRun engine or the server's singleton fallback.
 func (s *Server) resolveNewsPipeline() *macro.NewsPipeline {
 	if s.opts.DryRun != nil {
 		if eng, ok := s.opts.DryRun.(*paper.DryRunEngine); ok && eng.NewsPipeline() != nil {
 			return eng.NewsPipeline()
 		}
 	}
-	dataDir := "data"
-	if len(s.opts.DataDirs) > 0 {
-		dataDir = s.opts.DataDirs[0]
-	}
-	return macro.NewNewsPipeline(dataDir, "")
+	s.newsOnce.Do(func() {
+		if s.newsPipeline == nil {
+			dataDir := "data"
+			if len(s.opts.DataDirs) > 0 && s.opts.DataDirs[0] != "" {
+				dataDir = s.opts.DataDirs[0]
+			}
+			s.newsPipeline = macro.NewNewsPipeline(dataDir, "")
+		}
+	})
+	return s.newsPipeline
 }
 
 // handleNews returns recent ingested and classified news items.
@@ -2445,6 +2909,7 @@ func (s *Server) handleNewsIngest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req struct {
 		Title     string `json:"title"`
 		Summary   string `json:"summary"`
@@ -2471,5 +2936,3 @@ func (s *Server) handleNewsIngest(w http.ResponseWriter, r *http.Request) {
 		"report": rep,
 	})
 }
-
-

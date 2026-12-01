@@ -1,0 +1,29 @@
+[Unit]
+Description=PiQuant Autonomous Alpha Loop (kill-switch, free-model edits, verify, deploy, watchdog)
+After=network-online.target
+Wants=network-online.target
+Documentation=https://github.com/everett6/piquant-live/blob/main/docs/ALPHA_LOOP.md
+
+[Service]
+Type=oneshot
+User=everett
+WorkingDirectory=/home/everett/PiQuant/piquant-live
+Environment=PIQUANT_REPO_DIR=/home/everett/PiQuant/piquant-live
+Environment=PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# OPENROUTER_API_KEY, and (alpha-loop.env) PIQUANT_ALERT_WEBHOOK plus optional PIQUANT_SERVICE / PIQUANT_AUDIT_PATH.
+# systemd reads them before it hides the directory from the loop and the code it tests.
+EnvironmentFile=-/home/everett/.config/piquant/openrouter.env
+EnvironmentFile=-/home/everett/.config/piquant/alpha-loop.env
+InaccessiblePaths=-/etc/piquant -/home/everett/.config/piquant -/home/everett/.ssh
+ExecStart=/usr/bin/python3 scripts/alpha_loop.py
+
+# Housekeeping cores only: Go builds, tests and the race detector never touch the trading cores 2 and 3.
+CPUAffinity=0 1
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=1G
+
+# The script has its own time limits (up to four verifications). On stop it gets SIGTERM alone and time to roll back.
+TimeoutStartSec=8h
+TimeoutStopSec=15min
+KillMode=mixed

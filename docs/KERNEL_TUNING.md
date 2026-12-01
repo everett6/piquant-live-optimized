@@ -21,56 +21,39 @@ This document details how **low-latency kernel tuning**, **task scheduler bypass
 
 ---
 
-## 2. What "Kernel Bypass" Means on Linux for HFT & Quant
+## 2. What the tuning does, and what it is worth
 
-In low-latency Linux engineering, "kernel bypass" refers to preventing the operating system from interrupting or mediating high-frequency execution:
+Measured on the Pi 5 on 2026-11-30 (kernel 6.18.60+rpt-rpi-v8, engine on core 3, recorder on core 2):
 
-```mermaid
-flowchart TD
-    subgraph HousekeepingCores["Cores 0 & 1 (Housekeeping & OS)"]
-        LinuxOS["Linux CFS Scheduler & Daemons"]
-        NICInterrupts["Hardware IRQs (Ethernet / Wi-Fi / NVMe)"]
-        RCU["Kernel RCU Callbacks"]
-        WebDashboard["PiQuant Web Dashboard & REST API"]
-    end
+| Delay | Size |
+|---|---|
+| Network to the exchanges | tens to hundreds of **milliseconds** |
+| Waiting for a CPU (average run-queue delay) | engine 0.5 µs, recorder 4.9 µs |
+| Network card holding a received packet before its interrupt (`rx-usecs`) | up to 49 µs |
+| Engine's old event loop: sleep-polling every 50 µs (removed 2026-11-30) | 51 µs on average on the desktop; now 1 µs |
 
-    subgraph TradingCores["Cores 2 & 3 (Isolated Bare-Metal Quant)"]
-        Orderbook["L2 Order Book Replay & SPSC Ring Buffer (Core 3)"]
-        MLInference["MLOFI Alpha & GLFT Market Maker (Core 2)"]
-    end
+So the kernel was already fast; the software's own waiting was the larger part, and the network dwarfs both. No kernel
+setting can make the round trip to an exchange shorter.
 
-    NICInterrupts -.->|irqaffinity=0,1| LinuxOS
-    RCU -.->|rcu_nocbs=2,3| LinuxOS
-    LinuxOS -.->|isolcpus=2,3| TradingCores
-```
+1. **Core isolation (`isolcpus=2,3`)**: the scheduler puts no ordinary task on cores 2 and 3. The services are pinned
+   there with `CPUAffinity=` (`scripts/pi_harden.sh`), so the desktop and Pi-hole on cores 0–1 never delay them.
+2. **Interrupts on cores 0–1 (`irqaffinity=0,1`)**: per-CPU timers still run on every core.
+3. **No audit (`audit=0`)**: skips the audit hook on system calls.
+4. **Socket busy-polling** (`net.core.busy_poll=50`): poll the network device for up to 50 µs before sleeping.
+5. **No slow start after a quiet period** (`tcp_slow_start_after_idle=0`): an order sent on an idle connection is not held
+   to the initial window.
+6. **Rarer VM statistics work** (`vm.stat_interval=10`), **little swapping** (`vm.swappiness=1`).
+7. **`performance` governor** and **`rx-usecs 8`** (where the driver can), set at boot by `piquant-governor.service`.
 
-### The 7 Layers of Low-Latency Kernel Optimization Applied:
+Not used, on purpose:
 
-1. **Task Scheduler Bypass (`isolcpus=2,3`)**:
-   - The Linux Completely Fair Scheduler (CFS) is strictly forbidden from placing normal background tasks, systemd units, or user processes on Cores 2 and 3.
-   - Only processes explicitly bound via `sched_setaffinity` (or `CPUAffinity=2,3` in systemd) are executed on these cores.
-
-2. **Full Tickless Kernel (`nohz_full=2,3`)**:
-   - Standard Linux kernels fire a hardware timer interrupt tick 1,000 times per second (1 kHz) on every core to calculate process time-slices.
-   - `nohz_full=2,3` completely turns off the 1,000 Hz timer tick whenever a single thread runs on the isolated core, eliminating context-switch jitter.
-
-3. **RCU Offloading (`rcu_nocbs=2,3`)**:
-   - Moves Read-Copy-Update (RCU) garbage collection callbacks out of Cores 2 and 3 onto housekeeping Cores 0 and 1.
-
-4. **Hardware Interrupt (IRQ) Steering (`irqaffinity=0,1`)**:
-   - All network interface controller (NIC) packet interrupts, disk I/O, and USB events are trapped on Cores 0 and 1. Cores 2 and 3 experience zero interrupt handling overhead.
-
-5. **Socket Low-Latency Busy-Polling (`net.core.busy_poll=50`)**:
-   - Bypasses kernel network `softirqd` sleep/wake cycles.
-   - Sockets poll the network interface card's receive queue directly for incoming order book packets, delivering packets straight to user space in nanoseconds.
-
-6. **CPU Frequency Governor Lock (`performance`)**:
-   - Standard Linux dynamic governors (`ondemand` or `schedutil`) down-clock idle cores to 600 MHz to save power, introducing a 2–5 millisecond latency penalty when waking up for a price spike.
-   - PiQuant permanently locks all 4 Cortex-A76 cores at 2.4 GHz `performance` mode via `piquant-governor.service`.
-
-7. **Zero-Paging & Infinite Memlock (`LimitMEMLOCK=infinity`, `vm.swappiness=1`)**:
-   - Memory is locked into physical LPDDR4X RAM using `mlockall` / `CAP_IPC_LOCK`.
-   - The Linux kernel is prevented from paging or swapping out order book depth tables to disk.
+- **`nohz_full`, `rcu_nocbs`**: the Pi's kernel is built without `CONFIG_NO_HZ_FULL` and `CONFIG_RCU_NOCB_CPU`, so it ignores
+  both silently. The script adds them only to a kernel that has them; `check` says which options are ignored.
+- **`transparent_hugepage`**: same kernel, built without it. **`nosoftlockup`** only hides lockups.
+- **Real-time priority (FIFO/RR), `sched_rt_runtime_us=-1`**: one spinning FIFO thread on an isolated core can hang the
+  whole Pi, for a saving of at most the few µs above. Earlier versions set `-1`; `apply` puts the default back.
+- **Locked memory (`mlockall`)**: the programs do not call it. They use about 22 MB of 8 GB and no swap.
+- **A custom-built kernel, DPDK or AF_XDP**: would save microseconds and can leave a remote Pi unbootable.
 
 ---
 
@@ -99,55 +82,23 @@ sudo ./scripts/install.sh agent
 
 ## 4. Standalone Kernel Tuning Script (`scripts/tune-kernel.sh`)
 
-You can run the tuner directly on the Raspberry Pi 5 with the following commands:
-
-### A. Inspect Current Kernel State
 ```bash
-sudo ./scripts/tune-kernel.sh check
-```
-Reports active CPU governors, frequencies, isolated cores, tickless cores, sysctl socket parameters, and real-time limits.
-
-### B. Apply Low-Latency Optimizations
-```bash
-sudo ./scripts/tune-kernel.sh apply
-```
-Applies:
-- `/etc/sysctl.d/99-piquant-rt.conf`
-- `/etc/security/limits.d/99-piquant-rt.conf`
-- `/etc/systemd/system/piquant-governor.service`
-- Appends `isolcpus=2,3 nohz_full=2,3 rcu_nocbs=2,3 irqaffinity=0,1 transparent_hugepage=always audit=0 nosoftlockup` to `/boot/firmware/cmdline.txt`.
-
-### C. Install Real-Time Linux Kernel (`PREEMPT_RT`)
-To install the official 64-bit real-time kernel for Raspberry Pi OS:
-```bash
-sudo ./scripts/tune-kernel.sh rt-kernel
-```
-*Note: A reboot is required after updating kernel boot parameters or installing a real-time kernel (`sudo reboot`).*
-
-### D. Revert to Factory Settings
-If you ever want to revert all kernel parameters to default:
-```bash
-sudo ./scripts/tune-kernel.sh revert
+./scripts/tune-kernel.sh check          # show the active state (default; needs no root)
+sudo ./scripts/tune-kernel.sh apply     # apply; boot options take effect at the next reboot
+sudo ./scripts/tune-kernel.sh revert    # take out exactly what apply put in
+sudo ./scripts/tune-kernel.sh rt-kernel # install Raspberry Pi's PREEMPT_RT kernel (not recommended, see above)
+scripts/test_tune_kernel.sh             # test the boot-line editing on temporary files
 ```
 
----
+`apply` changes boot options, firmware settings and interrupts only on a Raspberry Pi. It edits its own options one by
+one, keeps the previous boot line in `cmdline.txt.piquant.bak`, writes the new one in a single step and refuses a line
+without `root=`. `revert` no longer restores `*.orig` files: those predate later edits such as the overclock.
 
-## 5. Verification Commands on Raspberry Pi 5
-
-After rebooting the Raspberry Pi 5 with kernel tuning active, verify the isolation:
+## 5. Verification on the Raspberry Pi 5
 
 ```bash
-# 1. Verify isolated cores
-cat /sys/devices/system/cpu/isolated
-# Output: 2-3
-
-# 2. Verify tickless cores
-cat /sys/devices/system/cpu/nohz_full
-# Output: 2-3
-
-# 3. Verify CPU governor frequency (should be 2400000 kHz on all 4 cores)
-cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq
-
-# 4. Verify systemd real-time scheduling priority (FIFO 80)
-systemctl status piquant-agent.service
+cat /sys/devices/system/cpu/isolated                          # 2-3
+cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor     # performance
+systemctl show -p CPUAffinity piquant piquant-collect         # 3 and 2
+cat /proc/$(pgrep -ox piquant)/schedstat                      # ns running, ns waiting for a CPU, slices
 ```

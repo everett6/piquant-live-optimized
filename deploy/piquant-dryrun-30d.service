@@ -1,0 +1,36 @@
+[Unit]
+Description=PiQuant 30-Day Autonomous Paper Money Dry Run Service (Raspberry Pi 5)
+After=network-online.target time-sync.target avahi-daemon.service
+Wants=network-online.target time-sync.target
+Documentation=https://github.com/everett6/piquant-live
+
+[Service]
+Type=simple
+User=piquant
+Group=piquant
+Environment=PIQUANT_DATA_DIR=/var/lib/piquant/data
+Environment=PIQUANT_LOG_DIR=/var/log/piquant
+WorkingDirectory=/var/lib/piquant
+ExecStart=/usr/local/bin/piquant dry-run --addr :8080 --data /var/lib/piquant/data --log-dir /var/log/piquant --secrets-dir /etc/piquant --duration-hours 720 --capital 1000 --max-drawdown 2.0 --window 30d --base-leverage 1.0 --max-leverage 2.0 --spot-only=false --enable-news=false --coinbase --feed-venue auto --trend-gate --region us-futures --extend-on-shutdown --flatten-on-shutdown --monthly-target 0 --target-win-rate 0 --expectancy-breaker 50 --max-hold-minutes 0 --cloud-params
+Restart=always
+RestartSec=3s
+
+# Normal CFS scheduling on non-isolated cores so HTTP/TLS/I/O never starves kernel threads on Pi 5
+CPUAffinity=0,1
+CPUSchedulingPolicy=other
+Nice=-5
+
+# Resource bounds for Raspberry Pi 5 (8 GB RAM target)
+MemoryHigh=3500M
+MemoryMax=4500M
+
+# Security sandbox
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/piquant /var/log/piquant
+ReadOnlyPaths=/etc/piquant
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

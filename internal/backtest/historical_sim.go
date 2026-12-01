@@ -118,10 +118,10 @@ func NewHistoricalSimulator(cfg SimulationConfig) *HistoricalSimulator {
 	if cfg.InitialCapital <= 0 {
 		cfg.InitialCapital = 1000.00
 	}
-	if cfg.MakerFeeBps <= 0 {
+	if math.IsNaN(cfg.MakerFeeBps) { // zero and negative (rebate) are real fees
 		cfg.MakerFeeBps = 2.0
 	}
-	if cfg.TakerFeeBps <= 0 {
+	if math.IsNaN(cfg.TakerFeeBps) {
 		cfg.TakerFeeBps = 5.0
 	}
 	if cfg.BaseKylesLambda <= 0 {

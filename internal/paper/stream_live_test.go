@@ -15,7 +15,7 @@ func TestLiveBinanceStreamIngestion60s(t *testing.T) {
 	}
 
 	ring := engine.NewSPSCRing(8192)
-	cfg := DefaultStreamConfig()
+	cfg := testStreamConfig()
 	cfg.EnableFallback = false // Strict live data only!
 
 	t.Logf("Initiating 60-second live Binance ingestion test with endpoint: %s", cfg.Endpoint)
@@ -34,7 +34,7 @@ func TestLiveBinanceStreamIngestion60s(t *testing.T) {
 	for {
 		select {
 		case <-ctx.Done():
-			total, depths, trades, gaps, recons, fallbacks, lastNs := ingestor.Stats()
+			total, depths, trades, gaps, recons, fallbacks, lastNs, _ := ingestor.Stats()
 			btcBook, hasBTC := ingestor.GetL2Book("BTCUSDT")
 			ethBook, hasETH := ingestor.GetL2Book("ETHUSDT")
 
@@ -64,7 +64,7 @@ func TestLiveBinanceStreamIngestion60s(t *testing.T) {
 			}
 			return
 		case <-ticker.C:
-			tot, dep, tr, _, _, _, _ := ingestor.Stats()
+			tot, dep, tr, _, _, _, _, _ := ingestor.Stats()
 			t.Logf("[%v elapsed] Received %d events (depths=%d, trades=%d)", time.Since(start).Round(time.Second), tot, dep, tr)
 		}
 	}

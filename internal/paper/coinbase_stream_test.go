@@ -141,9 +141,17 @@ func TestCoinbaseStreamIngestorPushToRing(t *testing.T) {
 	rawTicker := []byte(`{"type":"ticker","sequence":1001,"product_id":"BTC-USD","price":"75100.50","best_bid":"75100.00","best_ask":"75101.00","side":"buy","last_size":"0.25"}`)
 	ingestor.HandleStreamPayload(rawTicker)
 
+	// A ticker yields a top-of-book (depth) event at the mid first, then the trade print.
+	depth, ok := ring.Pop()
+	if !ok || depth.Kind != 1 || depth.Price != 75100.50 {
+		t.Fatalf("expected depth event at mid 75100.50 first, got %+v ok=%v", depth, ok)
+	}
 	ev, ok := ring.Pop()
 	if !ok {
 		t.Fatalf("expected MarketEvent popped from ring")
+	}
+	if ev.Kind != 0 {
+		t.Errorf("expected trade event, got kind %d", ev.Kind)
 	}
 	if ev.Price != 75100.50 {
 		t.Errorf("expected price 75100.50, got %f", ev.Price)
@@ -162,5 +170,83 @@ func TestCoinbaseStreamIngestorPushToRing(t *testing.T) {
 	btcSig := snap.Symbols["BTCUSDT"]
 	if btcSig == nil || btcSig.CoinbasePrice != 75100.50 {
 		t.Errorf("expected oracle updated with BTC price, got %+v", btcSig)
+	}
+}
+
+func TestCoinbaseStreamIngestorLevel2SnapshotAndUpdate(t *testing.T) {
+	ring := engine.NewSPSCRing(64)
+	cfg := DefaultCoinbaseStreamConfig()
+	ingestor := NewCoinbaseStreamIngestor(cfg, ring, nil)
+	ingestor.SetSymbolOrder([]string{"BTCUSDC", "ETHUSDT"})
+
+	snapMsg := []byte(`{
+		"type":"snapshot",
+		"product_id":"BTC-USD",
+		"bids":[["75000.00","1.5"],["74999.00","2.0"],["74998.00","3.0"]],
+		"asks":[["75001.00","1.2"],["75002.00","2.5"]]
+	}`)
+	ingestor.HandleStreamPayload(snapMsg)
+
+	ev, ok := ring.Pop()
+	if !ok || ev.Kind != 1 || ev.SymbolID != 0 || ev.Price != 75000.5 {
+		t.Fatalf("expected snapshot depth event mid=75000.5, got %+v ok=%v", ev, ok)
+	}
+
+	book, ok := ingestor.GetL2Book("BTCUSDC")
+	if !ok || !book.Initialized || book.NumBids != 3 || book.NumAsks != 2 {
+		t.Fatalf("expected 3x2 L2 book after snapshot, got ok=%v book=%+v", ok, book)
+	}
+
+	updMsg := []byte(`{
+		"type":"l2update",
+		"product_id":"BTC-USD",
+		"changes":[
+			["buy","74999.00","0"],
+			["buy","75000.50","0.8"],
+			["sell","75003.00","4.0"]
+		]
+	}`)
+	ingestor.HandleStreamPayload(updMsg)
+
+	ev2, ok := ring.Pop()
+	if !ok || ev2.Kind != 1 || ev2.Price != 75000.75 {
+		t.Fatalf("expected l2update depth event mid=75000.75, got %+v ok=%v", ev2, ok)
+	}
+
+	// Subsequent ticker should push trade without clobbering the multi-level L2 book back to 1x1.
+	tickerMsg := []byte(`{"type":"ticker","sequence":1002,"product_id":"BTC-USD","price":"75000.80","best_bid":"75000.50","best_ask":"75001.00","best_bid_size":"0.8","best_ask_size":"1.2","side":"buy","last_size":"0.10"}`)
+	ingestor.HandleStreamPayload(tickerMsg)
+
+	ev3, ok := ring.Pop()
+	if !ok || ev3.Kind != 0 || ev3.Price != 75000.80 {
+		t.Fatalf("expected ticker trade event only (Kind=0), got %+v ok=%v", ev3, ok)
+	}
+
+	book, ok = ingestor.GetL2Book("BTCUSDC")
+	if !ok || book.NumBids != 3 || book.NumAsks != 3 || book.Bids[0].Price != 75000.50 || book.Asks[2].Price != 75003.00 {
+		t.Fatalf("expected multi-level L2 book preserved after ticker, got %+v", book)
+	}
+}
+
+func TestCoinbaseStreamIngestorLevel2ErrorFallback(t *testing.T) {
+	ingestor := NewCoinbaseStreamIngestor(DefaultCoinbaseStreamConfig(), nil, nil)
+	err := ingestor.handleStreamPayload([]byte(`{"type":"error","message":"Failed to subscribe","reason":"level2_batch requires auth"}`))
+	if err == nil {
+		t.Fatal("expected level2_batch error to return error for immediate fallback reconnect")
+	}
+	if !ingestor.noLevel2.Load() {
+		t.Fatal("expected noLevel2 flag to be set after level2 rejection")
+	}
+}
+
+func BenchmarkCoinbaseSignalOracleUpdateTick(b *testing.B) {
+	oracle := NewCoinbaseSignalOracle([]string{"BTCUSDT", "ETHUSDT", "SOLUSDT"})
+	baseTime := time.Unix(1795300000, 0).UTC()
+	oracle.UpdateTick("BTC-USD", 75000, 74999, 75001, 0.1, true, baseTime)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		oracle.UpdateTick("BTC-USD", 75005, 75004, 75006, 0.2, true, baseTime.Add(time.Duration(i+1)*time.Millisecond))
 	}
 }

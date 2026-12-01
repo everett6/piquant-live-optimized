@@ -1,7 +1,17 @@
+//go:build quarantine
+
+// Quarantined 2026-11-11 (owner spec): Bybit is not a US venue and nothing uses this ingestor.
+// Build or test it with -tags quarantine.
+
 package paper
 
 import (
+	"bufio"
 	"context"
+	"encoding/binary"
+	"fmt"
+	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -137,7 +147,7 @@ func TestBybitStreamIngestorPushToRing(t *testing.T) {
 
 func TestDualVenueIngestorCreation(t *testing.T) {
 	ring := engine.NewSPSCRing(1024)
-	binanceCfg := DefaultStreamConfig()
+	binanceCfg := testStreamConfig()
 	bybitCfg := DefaultBybitStreamConfig()
 
 	dual := NewDualVenueIngestor(binanceCfg, bybitCfg, ring)
@@ -178,5 +188,179 @@ func BenchmarkBybitFastExtractSymbol(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = FastExtractBybitSymbol(bybitSampleSnapshot)
+	}
+}
+
+func TestBybitMarketFeedInterfaceAndCopyL2Book(t *testing.T) {
+	ring := engine.NewSPSCRing(1024)
+	ingestor := NewBybitStreamIngestor(DefaultBybitStreamConfig(), ring)
+
+	var feed MarketFeed = ingestor
+	if feed.IsFallback() {
+		t.Fatalf("expected IsFallback() == false for BybitStreamIngestor")
+	}
+
+	ingestor.HandleStreamPayload(bybitSampleSnapshot)
+	total, depths, _, _, _, _, lastNs, lastRealNs := feed.Stats()
+	if total != 1 || depths != 1 || lastNs == 0 || lastRealNs == 0 {
+		t.Fatalf("unexpected Stats(): total=%d depths=%d lastNs=%d lastRealNs=%d", total, depths, lastNs, lastRealNs)
+	}
+
+	var dst marketdata.L2OrderBook
+	if !feed.CopyL2Book("BTCUSDT", &dst) {
+		t.Fatalf("expected CopyL2Book to succeed")
+	}
+	mid, ok := dst.MidPrice()
+	if !ok || mid != 65000.25 {
+		t.Fatalf("expected mid=65000.25, got mid=%v ok=%v", mid, ok)
+	}
+}
+
+func writeTestWSFrame(c net.Conn, fin bool, op byte, payload []byte) error {
+	b0 := op & 0x0F
+	if fin {
+		b0 |= 0x80
+	}
+	var hdr [10]byte
+	hdr[0] = b0
+	n := len(payload)
+	var hdrLen int
+	if n <= 125 {
+		hdr[1] = byte(n)
+		hdrLen = 2
+	} else {
+		hdr[1] = 126
+		binary.BigEndian.PutUint16(hdr[2:4], uint16(n))
+		hdrLen = 4
+	}
+	if _, err := c.Write(hdr[:hdrLen]); err != nil {
+		return err
+	}
+	_, err := c.Write(payload)
+	return err
+}
+
+func TestBybitStreamFragmentedFrame(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	srvErr := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			srvErr <- err
+			return
+		}
+		defer conn.Close()
+
+		br := bufio.NewReader(conn)
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				srvErr <- err
+				return
+			}
+			if line == "\r\n" || line == "\n" {
+				break
+			}
+		}
+		if _, err := conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")); err != nil {
+			srvErr <- err
+			return
+		}
+		// Consume client subscribe frame
+		if _, err := (&wsReader{r: br}).next(); err != nil {
+			srvErr <- err
+			return
+		}
+		mid := len(bybitSampleSnapshot) / 2
+		if err := writeTestWSFrame(conn, false, 0x1, bybitSampleSnapshot[:mid]); err != nil {
+			srvErr <- err
+			return
+		}
+		if err := writeTestWSFrame(conn, true, 0x0, bybitSampleSnapshot[mid:]); err != nil {
+			srvErr <- err
+			return
+		}
+		_ = writeTestWSFrame(conn, true, 0x8, nil)
+		srvErr <- nil
+	}()
+
+	ring := engine.NewSPSCRing(1024)
+	cfg := DefaultBybitStreamConfig()
+	cfg.Endpoint = "ws://" + ln.Addr().String() + "/v5/public/linear"
+	cfg.PingInterval = time.Minute
+	ingestor := NewBybitStreamIngestor(cfg, ring)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	_ = ingestor.connectAndStream(ctx)
+	if err := <-srvErr; err != nil {
+		t.Fatalf("mock ws server error: %v", err)
+	}
+
+	ev, ok := ring.Pop()
+	if !ok {
+		t.Fatalf("expected reassembled fragmented snapshot event in ring")
+	}
+	if ev.Kind != 2 || ev.Price != 65000.25 {
+		t.Fatalf("unexpected event: %+v", ev)
+	}
+}
+
+// Deltas must move the book, keep levels beyond the reported depth, and drop the book on a gap.
+func TestBybitDeltasApplyAndGapsDropTheBook(t *testing.T) {
+	ring := engine.NewSPSCRing(64)
+	b := NewBybitStreamIngestor(DefaultBybitStreamConfig(), ring)
+	msg := func(typ string, u int, bids, asks string) {
+		b.HandleStreamPayload([]byte(fmt.Sprintf(`{"topic":"orderbook.50.BTCUSDT","type":"%s","data":{"s":"BTCUSDT","b":[%s],"a":[%s],"u":%d}}`, typ, bids, asks, u)))
+	}
+	var bids []string
+	for i := 0; i < 50; i++ {
+		bids = append(bids, fmt.Sprintf(`["%d","1"]`, 1000-i))
+	}
+	msg("delta", 9, `["1000","5"]`, ``) // before any snapshot: ignored
+	msg("snapshot", 10, strings.Join(bids, ","), `["1001","1"]`)
+	var dels []string
+	for i := 0; i < 25; i++ {
+		dels = append(dels, fmt.Sprintf(`["%d","0"]`, 1000-i))
+	}
+	msg("delta", 11, strings.Join(dels, ","), ``)
+	book, _ := b.GetL2Book("BTCUSDT")
+	if book.Bids[0].Price != 975 || book.NumBids != marketdata.BookDepth {
+		t.Fatalf("best bid %v, %d levels", book.Bids[0], book.NumBids)
+	}
+	ring.Pop()
+	if ev, ok := ring.Pop(); !ok || ev.Price != (975+1001)/2.0 {
+		t.Fatalf("event %+v %v", ev, ok)
+	}
+	msg("delta", 11, `["999","9"]`, ``) // repeat: ignored
+	msg("delta", 13, `["998","9"]`, ``) // 12 was lost
+	if book, _ = b.GetL2Book("BTCUSDT"); book.NumBids != 0 || b.stats.GapsDetected.Load() != 1 {
+		t.Fatalf("%d bids after a gap, %d gaps", book.NumBids, b.stats.GapsDetected.Load())
+	}
+	if _, ok := ring.Pop(); ok {
+		t.Fatal("no event may be sent from a broken book")
+	}
+	msg("snapshot", 1, `["5","1"]`, `["6","1"]`)
+	if book, _ = b.GetL2Book("BTCUSDT"); book.Bids[0].Price != 5 {
+		t.Fatal("a snapshot must restore the book, whatever its id")
+	}
+}
+
+func TestBybitStopDuringBackoffIsPrompt(t *testing.T) {
+	cfg := DefaultBybitStreamConfig()
+	cfg.Endpoint, cfg.ReconnectBase, cfg.ReconnectMax = "ws://127.0.0.1:1", 10*time.Second, 10*time.Second
+	b := NewBybitStreamIngestor(cfg, engine.NewSPSCRing(64))
+	b.Start(context.Background())
+	time.Sleep(50 * time.Millisecond)
+	start := time.Now()
+	b.Stop()
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("Stop took %v", d)
 	}
 }

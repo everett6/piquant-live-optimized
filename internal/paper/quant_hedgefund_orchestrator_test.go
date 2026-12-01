@@ -10,11 +10,12 @@ import (
 
 func TestQuantHedgeFundOrchestratorAndGuardrailsIntegration(t *testing.T) {
 	tempDir := t.TempDir()
-	cfg := DefaultDryRunConfig(tempDir)
-	cfg.OrderLatency = 100 * time.Millisecond // California fiber latency
+	cfg := testDryRunConfig(tempDir)
+	cfg.BuyThreshold, cfg.SellThreshold = 0.40, 0.60 // quoting-mechanics test: permissive entry gate (default 0.65/0.35 rejects neutral-conviction opens)
+	cfg.OrderLatency = 100 * time.Millisecond        // California fiber latency
 
 	ring := engine.NewSPSCRing(128)
-	stream := NewMarketStreamIngestor(DefaultStreamConfig(), ring)
+	stream := NewMarketStreamIngestor(testStreamConfig(), ring)
 	eng, err := NewDryRunEngine(cfg, ring, stream)
 	if err != nil {
 		t.Fatalf("failed to create engine: %v", err)

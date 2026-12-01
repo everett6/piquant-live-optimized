@@ -1,0 +1,1213 @@
+{
+  "all_15_coins_1x": {
+    "full_cagr_pct": 34.73,
+    "full_max_dd_pct": 39.78,
+    "full_sharpe": 1.024,
+    "calmar": 0.873,
+    "oos_2024_2026_cagr_pct": 11.13,
+    "oos_2024_2026_sharpe": 0.512,
+    "oos_2024_2026_max_dd_pct": 35.42,
+    "monthly_reset_1000": {
+      "total_months": 82,
+      "winning_months": 45,
+      "win_rate_pct": 54.88,
+      "mean_monthly_pct": 3.328,
+      "median_monthly_pct": 0.51,
+      "worst_month": {
+        "month": "2024-04",
+        "days": 30,
+        "start_eq": 1000.0,
+        "end_eq": 732.25,
+        "ret_pct": -26.78,
+        "max_dd_pct": 26.78
+      },
+      "worst_5_months": [
+        {
+          "month": "2024-04",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 732.25,
+          "ret_pct": -26.78,
+          "max_dd_pct": 26.78
+        },
+        {
+          "month": "2020-09",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 856.4,
+          "ret_pct": -14.36,
+          "max_dd_pct": 16.2
+        },
+        {
+          "month": "2021-12",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 876.17,
+          "ret_pct": -12.38,
+          "max_dd_pct": 12.38
+        },
+        {
+          "month": "2022-04",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 906.59,
+          "ret_pct": -9.34,
+          "max_dd_pct": 11.51
+        },
+        {
+          "month": "2021-06",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 912.64,
+          "ret_pct": -8.74,
+          "max_dd_pct": 10.33
+        }
+      ],
+      "best_5_months": [
+        {
+          "month": "2024-11",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 1756.32,
+          "ret_pct": 75.63,
+          "max_dd_pct": 6.24
+        },
+        {
+          "month": "2021-01",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1534.79,
+          "ret_pct": 53.48,
+          "max_dd_pct": 14.21
+        },
+        {
+          "month": "2020-11",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 1488.59,
+          "ret_pct": 48.86,
+          "max_dd_pct": 12.95
+        },
+        {
+          "month": "2020-07",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1338.27,
+          "ret_pct": 33.83,
+          "max_dd_pct": 1.92
+        },
+        {
+          "month": "2024-03",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1224.02,
+          "ret_pct": 22.4,
+          "max_dd_pct": 14.54
+        }
+      ],
+      "total_monthly_profit_usd": 2729.41
+    },
+    "yearly_reset_1000": {
+      "total_years": 7,
+      "winning_years": 4,
+      "win_rate_pct": 57.14,
+      "total_yearly_profit_usd": 3219.38,
+      "years": [
+        {
+          "year": 2020,
+          "days": 366,
+          "start_eq": 1000.0,
+          "end_eq": 2187.64,
+          "ret_pct": 118.76,
+          "max_dd_pct": 22.51
+        },
+        {
+          "year": 2021,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 2509.27,
+          "ret_pct": 150.93,
+          "max_dd_pct": 31.28
+        },
+        {
+          "year": 2022,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 774.53,
+          "ret_pct": -22.55,
+          "max_dd_pct": 23.94
+        },
+        {
+          "year": 2023,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1338.87,
+          "ret_pct": 33.89,
+          "max_dd_pct": 7.54
+        },
+        {
+          "year": 2024,
+          "days": 366,
+          "start_eq": 1000.0,
+          "end_eq": 1529.22,
+          "ret_pct": 52.92,
+          "max_dd_pct": 35.23
+        },
+        {
+          "year": 2025,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 901.58,
+          "ret_pct": -9.84,
+          "max_dd_pct": 20.79
+        },
+        {
+          "year": 2026,
+          "days": 304,
+          "start_eq": 1000.0,
+          "end_eq": 978.27,
+          "ret_pct": -2.17,
+          "max_dd_pct": 13.4
+        }
+      ]
+    }
+  },
+  "all_10_stocks_1x": {
+    "full_cagr_pct": 15.14,
+    "full_max_dd_pct": 13.61,
+    "full_sharpe": 1.431,
+    "calmar": 1.112,
+    "oos_2024_2026_cagr_pct": 15.76,
+    "oos_2024_2026_sharpe": 1.575,
+    "oos_2024_2026_max_dd_pct": 6.47,
+    "monthly_reset_1000": {
+      "total_months": 82,
+      "winning_months": 55,
+      "win_rate_pct": 67.07,
+      "mean_monthly_pct": 1.221,
+      "median_monthly_pct": 1.34,
+      "worst_month": {
+        "month": "2020-09",
+        "days": 30,
+        "start_eq": 1000.0,
+        "end_eq": 921.41,
+        "ret_pct": -7.86,
+        "max_dd_pct": 9.59
+      },
+      "worst_5_months": [
+        {
+          "month": "2020-09",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 921.41,
+          "ret_pct": -7.86,
+          "max_dd_pct": 9.59
+        },
+        {
+          "month": "2020-10",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 953.06,
+          "ret_pct": -4.69,
+          "max_dd_pct": 5.04
+        },
+        {
+          "month": "2026-02",
+          "days": 28,
+          "start_eq": 1000.0,
+          "end_eq": 964.11,
+          "ret_pct": -3.59,
+          "max_dd_pct": 3.74
+        },
+        {
+          "month": "2022-10",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 971.62,
+          "ret_pct": -2.84,
+          "max_dd_pct": 2.92
+        },
+        {
+          "month": "2026-06",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 972.74,
+          "ret_pct": -2.73,
+          "max_dd_pct": 4.38
+        }
+      ],
+      "best_5_months": [
+        {
+          "month": "2024-02",
+          "days": 29,
+          "start_eq": 1000.0,
+          "end_eq": 1105.67,
+          "ret_pct": 10.57,
+          "max_dd_pct": 2.02
+        },
+        {
+          "month": "2020-07",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1064.64,
+          "ret_pct": 6.46,
+          "max_dd_pct": 1.28
+        },
+        {
+          "month": "2025-05",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1054.87,
+          "ret_pct": 5.49,
+          "max_dd_pct": 1.67
+        },
+        {
+          "month": "2023-05",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1052.64,
+          "ret_pct": 5.26,
+          "max_dd_pct": 1.81
+        },
+        {
+          "month": "2023-01",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1052.14,
+          "ret_pct": 5.21,
+          "max_dd_pct": 1.33
+        }
+      ],
+      "total_monthly_profit_usd": 1001.1
+    },
+    "yearly_reset_1000": {
+      "total_years": 7,
+      "winning_years": 6,
+      "win_rate_pct": 85.71,
+      "total_yearly_profit_usd": 1071.39,
+      "years": [
+        {
+          "year": 2020,
+          "days": 366,
+          "start_eq": 1000.0,
+          "end_eq": 1127.04,
+          "ret_pct": 12.7,
+          "max_dd_pct": 13.61
+        },
+        {
+          "year": 2021,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1158.25,
+          "ret_pct": 15.82,
+          "max_dd_pct": 3.31
+        },
+        {
+          "year": 2022,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 977.53,
+          "ret_pct": -2.25,
+          "max_dd_pct": 10.5
+        },
+        {
+          "year": 2023,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1357.14,
+          "ret_pct": 35.71,
+          "max_dd_pct": 4.9
+        },
+        {
+          "year": 2024,
+          "days": 366,
+          "start_eq": 1000.0,
+          "end_eq": 1221.79,
+          "ret_pct": 22.18,
+          "max_dd_pct": 4.53
+        },
+        {
+          "year": 2025,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1172.23,
+          "ret_pct": 17.22,
+          "max_dd_pct": 3.79
+        },
+        {
+          "year": 2026,
+          "days": 304,
+          "start_eq": 1000.0,
+          "end_eq": 1057.41,
+          "ret_pct": 5.74,
+          "max_dd_pct": 6.47
+        }
+      ]
+    }
+  },
+  "all_25_assets_raw_1x": {
+    "full_cagr_pct": 21.41,
+    "full_max_dd_pct": 12.42,
+    "full_sharpe": 1.684,
+    "calmar": 1.724,
+    "oos_2024_2026_cagr_pct": 18.7,
+    "oos_2024_2026_sharpe": 1.649,
+    "oos_2024_2026_max_dd_pct": 8.33,
+    "monthly_reset_1000": {
+      "total_months": 82,
+      "winning_months": 54,
+      "win_rate_pct": 65.85,
+      "mean_monthly_pct": 1.728,
+      "median_monthly_pct": 1.03,
+      "worst_month": {
+        "month": "2020-09",
+        "days": 30,
+        "start_eq": 1000.0,
+        "end_eq": 906.66,
+        "ret_pct": -9.33,
+        "max_dd_pct": 10.74
+      },
+      "worst_5_months": [
+        {
+          "month": "2020-09",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 906.66,
+          "ret_pct": -9.33,
+          "max_dd_pct": 10.74
+        },
+        {
+          "month": "2024-04",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 937.21,
+          "ret_pct": -6.28,
+          "max_dd_pct": 6.43
+        },
+        {
+          "month": "2026-02",
+          "days": 28,
+          "start_eq": 1000.0,
+          "end_eq": 959.08,
+          "ret_pct": -4.09,
+          "max_dd_pct": 4.15
+        },
+        {
+          "month": "2022-04",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 961.48,
+          "ret_pct": -3.85,
+          "max_dd_pct": 5.24
+        },
+        {
+          "month": "2024-08",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 961.72,
+          "ret_pct": -3.83,
+          "max_dd_pct": 3.83
+        }
+      ],
+      "best_5_months": [
+        {
+          "month": "2024-11",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 1178.14,
+          "ret_pct": 17.81,
+          "max_dd_pct": 1.45
+        },
+        {
+          "month": "2024-02",
+          "days": 29,
+          "start_eq": 1000.0,
+          "end_eq": 1168.04,
+          "ret_pct": 16.8,
+          "max_dd_pct": 1.6
+        },
+        {
+          "month": "2020-07",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1148.97,
+          "ret_pct": 14.9,
+          "max_dd_pct": 1.34
+        },
+        {
+          "month": "2020-11",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 1126.78,
+          "ret_pct": 12.68,
+          "max_dd_pct": 2.56
+        },
+        {
+          "month": "2024-03",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1092.27,
+          "ret_pct": 9.23,
+          "max_dd_pct": 3.1
+        }
+      ],
+      "total_monthly_profit_usd": 1417.02
+    },
+    "yearly_reset_1000": {
+      "total_years": 7,
+      "winning_years": 6,
+      "win_rate_pct": 85.71,
+      "total_yearly_profit_usd": 1561.57,
+      "years": [
+        {
+          "year": 2020,
+          "days": 366,
+          "start_eq": 1000.0,
+          "end_eq": 1394.88,
+          "ret_pct": 39.49,
+          "max_dd_pct": 12.1
+        },
+        {
+          "year": 2021,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1402.33,
+          "ret_pct": 40.23,
+          "max_dd_pct": 6.91
+        },
+        {
+          "year": 2022,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 917.6,
+          "ret_pct": -8.24,
+          "max_dd_pct": 12.28
+        },
+        {
+          "year": 2023,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1291.06,
+          "ret_pct": 29.11,
+          "max_dd_pct": 4.42
+        },
+        {
+          "year": 2024,
+          "days": 366,
+          "start_eq": 1000.0,
+          "end_eq": 1386.17,
+          "ret_pct": 38.62,
+          "max_dd_pct": 8.33
+        },
+        {
+          "year": 2025,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1145.9,
+          "ret_pct": 14.59,
+          "max_dd_pct": 4.65
+        },
+        {
+          "year": 2026,
+          "days": 304,
+          "start_eq": 1000.0,
+          "end_eq": 1023.63,
+          "ret_pct": 2.36,
+          "max_dd_pct": 6.91
+        }
+      ]
+    }
+  },
+  "all_25_assets_fixed_1x": {
+    "full_cagr_pct": 19.38,
+    "full_max_dd_pct": 11.42,
+    "full_sharpe": 1.642,
+    "calmar": 1.697,
+    "oos_2024_2026_cagr_pct": 17.5,
+    "oos_2024_2026_sharpe": 1.591,
+    "oos_2024_2026_max_dd_pct": 8.41,
+    "monthly_reset_1000": {
+      "total_months": 82,
+      "winning_months": 52,
+      "win_rate_pct": 63.41,
+      "mean_monthly_pct": 1.576,
+      "median_monthly_pct": 0.895,
+      "worst_month": {
+        "month": "2020-09",
+        "days": 30,
+        "start_eq": 1000.0,
+        "end_eq": 910.66,
+        "ret_pct": -8.93,
+        "max_dd_pct": 10.3
+      },
+      "worst_5_months": [
+        {
+          "month": "2020-09",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 910.66,
+          "ret_pct": -8.93,
+          "max_dd_pct": 10.3
+        },
+        {
+          "month": "2024-04",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 937.68,
+          "ret_pct": -6.23,
+          "max_dd_pct": 6.38
+        },
+        {
+          "month": "2022-04",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 960.69,
+          "ret_pct": -3.93,
+          "max_dd_pct": 5.32
+        },
+        {
+          "month": "2026-02",
+          "days": 28,
+          "start_eq": 1000.0,
+          "end_eq": 961.66,
+          "ret_pct": -3.83,
+          "max_dd_pct": 3.89
+        },
+        {
+          "month": "2026-06",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 961.79,
+          "ret_pct": -3.82,
+          "max_dd_pct": 4.2
+        }
+      ],
+      "best_5_months": [
+        {
+          "month": "2024-02",
+          "days": 29,
+          "start_eq": 1000.0,
+          "end_eq": 1167.75,
+          "ret_pct": 16.78,
+          "max_dd_pct": 1.6
+        },
+        {
+          "month": "2024-11",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 1163.47,
+          "ret_pct": 16.35,
+          "max_dd_pct": 1.4
+        },
+        {
+          "month": "2020-07",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1148.97,
+          "ret_pct": 14.9,
+          "max_dd_pct": 1.34
+        },
+        {
+          "month": "2020-11",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 1107.05,
+          "ret_pct": 10.71,
+          "max_dd_pct": 2.04
+        },
+        {
+          "month": "2024-03",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1086.0,
+          "ret_pct": 8.6,
+          "max_dd_pct": 2.81
+        }
+      ],
+      "total_monthly_profit_usd": 1292.44
+    },
+    "yearly_reset_1000": {
+      "total_years": 7,
+      "winning_years": 6,
+      "win_rate_pct": 85.71,
+      "total_yearly_profit_usd": 1407.42,
+      "years": [
+        {
+          "year": 2020,
+          "days": 366,
+          "start_eq": 1000.0,
+          "end_eq": 1376.98,
+          "ret_pct": 37.7,
+          "max_dd_pct": 11.42
+        },
+        {
+          "year": 2021,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1354.7,
+          "ret_pct": 35.47,
+          "max_dd_pct": 6.37
+        },
+        {
+          "year": 2022,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 921.14,
+          "ret_pct": -7.89,
+          "max_dd_pct": 10.89
+        },
+        {
+          "year": 2023,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1237.46,
+          "ret_pct": 23.75,
+          "max_dd_pct": 4.42
+        },
+        {
+          "year": 2024,
+          "days": 366,
+          "start_eq": 1000.0,
+          "end_eq": 1351.86,
+          "ret_pct": 35.19,
+          "max_dd_pct": 8.41
+        },
+        {
+          "year": 2025,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1142.35,
+          "ret_pct": 14.23,
+          "max_dd_pct": 4.52
+        },
+        {
+          "year": 2026,
+          "days": 304,
+          "start_eq": 1000.0,
+          "end_eq": 1022.93,
+          "ret_pct": 2.29,
+          "max_dd_pct": 6.66
+        }
+      ]
+    }
+  },
+  "q53_combo_1x_before_fix": {
+    "full_cagr_pct": 20.37,
+    "full_max_dd_pct": 9.33,
+    "full_sharpe": 2.071,
+    "calmar": 2.183,
+    "oos_2024_2026_cagr_pct": 18.28,
+    "oos_2024_2026_sharpe": 2.051,
+    "oos_2024_2026_max_dd_pct": 5.06,
+    "monthly_reset_1000": {
+      "total_months": 82,
+      "winning_months": 57,
+      "win_rate_pct": 69.51,
+      "mean_monthly_pct": 1.605,
+      "median_monthly_pct": 0.885,
+      "worst_month": {
+        "month": "2020-09",
+        "days": 30,
+        "start_eq": 1000.0,
+        "end_eq": 936.42,
+        "ret_pct": -6.36,
+        "max_dd_pct": 7.68
+      },
+      "worst_5_months": [
+        {
+          "month": "2020-09",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 936.42,
+          "ret_pct": -6.36,
+          "max_dd_pct": 7.68
+        },
+        {
+          "month": "2022-08",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 975.86,
+          "ret_pct": -2.41,
+          "max_dd_pct": 5.27
+        },
+        {
+          "month": "2024-08",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 976.29,
+          "ret_pct": -2.37,
+          "max_dd_pct": 2.38
+        },
+        {
+          "month": "2022-04",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 977.07,
+          "ret_pct": -2.29,
+          "max_dd_pct": 4.31
+        },
+        {
+          "month": "2021-09",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 980.82,
+          "ret_pct": -1.92,
+          "max_dd_pct": 3.93
+        }
+      ],
+      "best_5_months": [
+        {
+          "month": "2024-02",
+          "days": 29,
+          "start_eq": 1000.0,
+          "end_eq": 1146.14,
+          "ret_pct": 14.61,
+          "max_dd_pct": 0.91
+        },
+        {
+          "month": "2020-11",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 1094.59,
+          "ret_pct": 9.46,
+          "max_dd_pct": 1.36
+        },
+        {
+          "month": "2020-07",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1080.45,
+          "ret_pct": 8.04,
+          "max_dd_pct": 0.83
+        },
+        {
+          "month": "2025-05",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1074.68,
+          "ret_pct": 7.47,
+          "max_dd_pct": 1.17
+        },
+        {
+          "month": "2023-01",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1072.06,
+          "ret_pct": 7.21,
+          "max_dd_pct": 1.54
+        }
+      ],
+      "total_monthly_profit_usd": 1316.05
+    },
+    "yearly_reset_1000": {
+      "total_years": 7,
+      "winning_years": 6,
+      "win_rate_pct": 85.71,
+      "total_yearly_profit_usd": 1443.32,
+      "years": [
+        {
+          "year": 2020,
+          "days": 366,
+          "start_eq": 1000.0,
+          "end_eq": 1344.43,
+          "ret_pct": 34.44,
+          "max_dd_pct": 7.88
+        },
+        {
+          "year": 2021,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1302.51,
+          "ret_pct": 30.25,
+          "max_dd_pct": 4.47
+        },
+        {
+          "year": 2022,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 966.03,
+          "ret_pct": -3.4,
+          "max_dd_pct": 9.33
+        },
+        {
+          "year": 2023,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1304.75,
+          "ret_pct": 30.47,
+          "max_dd_pct": 4.33
+        },
+        {
+          "year": 2024,
+          "days": 366,
+          "start_eq": 1000.0,
+          "end_eq": 1269.7,
+          "ret_pct": 26.97,
+          "max_dd_pct": 3.99
+        },
+        {
+          "year": 2025,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1195.99,
+          "ret_pct": 19.6,
+          "max_dd_pct": 2.99
+        },
+        {
+          "year": 2026,
+          "days": 304,
+          "start_eq": 1000.0,
+          "end_eq": 1059.91,
+          "ret_pct": 5.99,
+          "max_dd_pct": 5.06
+        }
+      ]
+    }
+  },
+  "q55_combo_1x_after_fix": {
+    "full_cagr_pct": 18.8,
+    "full_max_dd_pct": 7.83,
+    "full_sharpe": 2.077,
+    "calmar": 2.401,
+    "oos_2024_2026_cagr_pct": 16.7,
+    "oos_2024_2026_sharpe": 1.983,
+    "oos_2024_2026_max_dd_pct": 4.61,
+    "monthly_reset_1000": {
+      "total_months": 82,
+      "winning_months": 58,
+      "win_rate_pct": 70.73,
+      "mean_monthly_pct": 1.49,
+      "median_monthly_pct": 0.855,
+      "worst_month": {
+        "month": "2020-09",
+        "days": 30,
+        "start_eq": 1000.0,
+        "end_eq": 940.22,
+        "ret_pct": -5.98,
+        "max_dd_pct": 7.3
+      },
+      "worst_5_months": [
+        {
+          "month": "2020-09",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 940.22,
+          "ret_pct": -5.98,
+          "max_dd_pct": 7.3
+        },
+        {
+          "month": "2022-08",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 970.72,
+          "ret_pct": -2.93,
+          "max_dd_pct": 4.84
+        },
+        {
+          "month": "2024-08",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 977.22,
+          "ret_pct": -2.28,
+          "max_dd_pct": 2.28
+        },
+        {
+          "month": "2021-09",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 979.8,
+          "ret_pct": -2.02,
+          "max_dd_pct": 4.03
+        },
+        {
+          "month": "2023-04",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 982.11,
+          "ret_pct": -1.79,
+          "max_dd_pct": 3.65
+        }
+      ],
+      "best_5_months": [
+        {
+          "month": "2024-02",
+          "days": 29,
+          "start_eq": 1000.0,
+          "end_eq": 1147.08,
+          "ret_pct": 14.71,
+          "max_dd_pct": 0.91
+        },
+        {
+          "month": "2020-11",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 1091.38,
+          "ret_pct": 9.14,
+          "max_dd_pct": 1.36
+        },
+        {
+          "month": "2020-07",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1080.45,
+          "ret_pct": 8.04,
+          "max_dd_pct": 0.83
+        },
+        {
+          "month": "2024-03",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1069.85,
+          "ret_pct": 6.99,
+          "max_dd_pct": 1.5
+        },
+        {
+          "month": "2023-01",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1064.38,
+          "ret_pct": 6.44,
+          "max_dd_pct": 1.54
+        }
+      ],
+      "total_monthly_profit_usd": 1221.56
+    },
+    "yearly_reset_1000": {
+      "total_years": 7,
+      "winning_years": 6,
+      "win_rate_pct": 85.71,
+      "total_yearly_profit_usd": 1333.23,
+      "years": [
+        {
+          "year": 2020,
+          "days": 366,
+          "start_eq": 1000.0,
+          "end_eq": 1349.94,
+          "ret_pct": 34.99,
+          "max_dd_pct": 7.51
+        },
+        {
+          "year": 2021,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1254.78,
+          "ret_pct": 25.48,
+          "max_dd_pct": 4.03
+        },
+        {
+          "year": 2022,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 968.74,
+          "ret_pct": -3.13,
+          "max_dd_pct": 7.83
+        },
+        {
+          "year": 2023,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1277.6,
+          "ret_pct": 27.76,
+          "max_dd_pct": 4.33
+        },
+        {
+          "year": 2024,
+          "days": 366,
+          "start_eq": 1000.0,
+          "end_eq": 1270.02,
+          "ret_pct": 27.0,
+          "max_dd_pct": 4.03
+        },
+        {
+          "year": 2025,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1164.43,
+          "ret_pct": 16.44,
+          "max_dd_pct": 2.88
+        },
+        {
+          "year": 2026,
+          "days": 304,
+          "start_eq": 1000.0,
+          "end_eq": 1047.72,
+          "ret_pct": 4.77,
+          "max_dd_pct": 3.91
+        }
+      ]
+    }
+  },
+  "q55_combo_scaled_tv16_cap1.8": {
+    "full_cagr_pct": 29.17,
+    "full_max_dd_pct": 10.74,
+    "full_sharpe": 2.062,
+    "calmar": 2.716,
+    "oos_2024_2026_cagr_pct": 23.98,
+    "oos_2024_2026_sharpe": 1.78,
+    "oos_2024_2026_max_dd_pct": 7.22,
+    "monthly_reset_1000": {
+      "total_months": 82,
+      "winning_months": 57,
+      "win_rate_pct": 69.51,
+      "mean_monthly_pct": 2.243,
+      "median_monthly_pct": 1.53,
+      "worst_month": {
+        "month": "2020-09",
+        "days": 30,
+        "start_eq": 1000.0,
+        "end_eq": 934.37,
+        "ret_pct": -6.56,
+        "max_dd_pct": 8.36
+      },
+      "worst_5_months": [
+        {
+          "month": "2020-09",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 934.37,
+          "ret_pct": -6.56,
+          "max_dd_pct": 8.36
+        },
+        {
+          "month": "2024-08",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 959.25,
+          "ret_pct": -4.08,
+          "max_dd_pct": 4.09
+        },
+        {
+          "month": "2021-09",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 960.91,
+          "ret_pct": -3.91,
+          "max_dd_pct": 6.53
+        },
+        {
+          "month": "2022-08",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 964.89,
+          "ret_pct": -3.51,
+          "max_dd_pct": 5.96
+        },
+        {
+          "month": "2023-04",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 970.19,
+          "ret_pct": -2.98,
+          "max_dd_pct": 6.01
+        }
+      ],
+      "best_5_months": [
+        {
+          "month": "2024-02",
+          "days": 29,
+          "start_eq": 1000.0,
+          "end_eq": 1188.51,
+          "ret_pct": 18.85,
+          "max_dd_pct": 1.01
+        },
+        {
+          "month": "2020-07",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1131.56,
+          "ret_pct": 13.16,
+          "max_dd_pct": 1.5
+        },
+        {
+          "month": "2023-01",
+          "days": 31,
+          "start_eq": 1000.0,
+          "end_eq": 1106.15,
+          "ret_pct": 10.61,
+          "max_dd_pct": 2.44
+        },
+        {
+          "month": "2023-11",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 1104.39,
+          "ret_pct": 10.44,
+          "max_dd_pct": 1.23
+        },
+        {
+          "month": "2020-11",
+          "days": 30,
+          "start_eq": 1000.0,
+          "end_eq": 1100.64,
+          "ret_pct": 10.06,
+          "max_dd_pct": 1.94
+        }
+      ],
+      "total_monthly_profit_usd": 1840.04
+    },
+    "yearly_reset_1000": {
+      "total_years": 7,
+      "winning_years": 6,
+      "win_rate_pct": 85.71,
+      "total_yearly_profit_usd": 2093.78,
+      "years": [
+        {
+          "year": 2020,
+          "days": 366,
+          "start_eq": 1000.0,
+          "end_eq": 1512.16,
+          "ret_pct": 51.22,
+          "max_dd_pct": 8.75
+        },
+        {
+          "year": 2021,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1403.74,
+          "ret_pct": 40.37,
+          "max_dd_pct": 6.53
+        },
+        {
+          "year": 2022,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 969.88,
+          "ret_pct": -3.01,
+          "max_dd_pct": 10.74
+        },
+        {
+          "year": 2023,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1519.92,
+          "ret_pct": 51.99,
+          "max_dd_pct": 7.02
+        },
+        {
+          "year": 2024,
+          "days": 366,
+          "start_eq": 1000.0,
+          "end_eq": 1314.72,
+          "ret_pct": 31.47,
+          "max_dd_pct": 7.06
+        },
+        {
+          "year": 2025,
+          "days": 365,
+          "start_eq": 1000.0,
+          "end_eq": 1282.09,
+          "ret_pct": 28.21,
+          "max_dd_pct": 4.85
+        },
+        {
+          "year": 2026,
+          "days": 304,
+          "start_eq": 1000.0,
+          "end_eq": 1091.27,
+          "ret_pct": 9.13,
+          "max_dd_pct": 6.61
+        }
+      ]
+    }
+  }
+}

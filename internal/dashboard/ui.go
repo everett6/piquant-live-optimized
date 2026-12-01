@@ -112,6 +112,35 @@ const indexHTML = `<!doctype html>
   .mode-btn:hover{background:var(--panel)}
 
   main{flex:1;padding:24px;max-width:1480px;width:100%;margin:0 auto}
+  /* Live tab: only real numbers from the engine's files */
+  .lv-banner{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;
+    padding:14px 18px;margin-bottom:18px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}
+  .lv-banner .t{font-size:17px;font-weight:700}
+  .lv-banner .s{font-size:12px;color:var(--muted)}
+  .lv-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px}
+  .lv-alloc{display:flex;height:14px;border-radius:7px;overflow:hidden;background:var(--panel2);
+    border:1px solid var(--line-subtle);margin:14px 0 8px}
+  .lv-alloc span{display:block;height:100%}
+  .lv-legend{display:flex;flex-wrap:wrap;gap:14px;font-size:12px;color:var(--muted)}
+  .lv-legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+  .lv-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+  .lv-scroll table{min-width:520px}
+  .lv-num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+  #tab-live .pill{white-space:nowrap}
+  .lv-pos{color:var(--accent)} .lv-neg{color:var(--bad)} .lv-dim{color:var(--muted)}
+  .lv-note{font-size:12px;color:var(--muted);margin-top:10px;line-height:1.5}
+  .lv-demo-banner{padding:12px 16px;margin-bottom:16px;border-radius:12px;border:1px solid rgba(255,171,0,.4);
+    background:var(--warn-dim);color:var(--warn);font-size:13px;font-weight:600}
+  @media(max-width:1100px){
+    header{flex-wrap:wrap;padding:10px 16px;gap:8px 10px}
+    nav{order:3;flex-basis:100%;margin-left:0}
+    .pills{flex-wrap:wrap}
+  }
+  @media(max-width:600px){
+    main{padding:14px 12px}
+    .pills .mode-btn{display:none}
+    .card{padding:14px}
+  }
   .tab-pane{display:none}
   .tab-pane.active{display:block;animation:fadein .2s ease-out}
   @keyframes fadein{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
@@ -255,7 +284,8 @@ const indexHTML = `<!doctype html>
     <span class="tag" style="color:var(--accent);border-color:rgba(0,230,118,.3)">Research OS</span>
   </div>
   <nav id="mainNav">
-    <button class="active" data-tab="tab-overview">Overview</button>
+    <button class="active" data-tab="tab-live">Live</button>
+    <button data-tab="tab-overview">Demo (simulated)</button>
     <button data-tab="tab-dryrun">Paper Trading</button>
     <button data-tab="tab-tax">Tax &amp; 8949</button>
     <button data-tab="tab-research">Research</button>
@@ -279,8 +309,88 @@ const indexHTML = `<!doctype html>
 </header>
 
 <main>
-  <!-- TAB 1: OVERVIEW -->
-  <div id="tab-overview" class="tab-pane active">
+  <!-- TAB 0: LIVE (real data only) -->
+  <div id="tab-live" class="tab-pane active">
+    <div class="lv-banner">
+      <div>
+        <div class="t" id="lvHeadline">Loading live status&hellip;</div>
+        <div class="s" id="lvSub">Paper money only. No real orders are sent.</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <span class="pill info">Paper only</span>
+        <span class="pill" id="lvFresh">&ndash;</span>
+        <button class="btn btn-secondary" id="lvRefresh" style="padding:6px 12px;font-size:12px">Refresh</button>
+      </div>
+    </div>
+
+    <div class="grid">
+      <section class="card span12">
+        <h2>Blend A &mdash; the strategy being paper-traded <span class="meta" id="lvBlendMeta"></span></h2>
+        <div class="lv-kpis" id="lvBlendKpis"></div>
+        <div class="lv-alloc" id="lvAlloc" aria-label="Target allocation"></div>
+        <div class="lv-legend" id="lvAllocLegend"></div>
+        <div class="lv-note">60% goes to the trend rule (in BTC and ETH only while each is trending up, otherwise
+          parked in T-bills) and 40% to the funding-carry sleeve. A drawdown taper cuts size between 6% and 20% below
+          the high. Backtest 2020&ndash;2026: about +2.1%/month with a worst drop of &minus;19.8%; past results do not
+          promise future ones.</div>
+      </section>
+
+      <section class="card span8">
+        <h2>Paper ledgers <span class="meta" id="lvLedgerMeta"></span></h2>
+        <div class="lv-scroll">
+          <table class="table">
+            <thead><tr><th>Ledger</th><th class="lv-num">Return</th><th class="lv-num">Worst drop</th>
+              <th class="lv-num">Position now</th><th>Status</th></tr></thead>
+            <tbody id="lvLedgers"><tr><td colspan="5" class="lv-dim">Loading&hellip;</td></tr></tbody>
+          </table>
+        </div>
+        <div class="lv-note">Each ledger follows one rule with paper money from the same start day. "BH" (buy and
+          hold) is the benchmark to beat.</div>
+      </section>
+
+      <section class="card span4">
+        <h2>Tick recorder <span class="meta" id="lvRecMeta"></span></h2>
+        <div id="lvVenues" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px"></div>
+        <div class="lv-kpis" id="lvRecKpis"></div>
+        <div class="lv-note" id="lvRecNote"></div>
+      </section>
+
+      <section class="card span12">
+        <h2>Autonomous Alpha Discovery (LFM3 v2) <span class="meta" id="lvShadowMeta"></span></h2>
+        <div class="lv-kpis" id="lvShadowKpis"></div>
+        <div class="lv-scroll" style="margin-top:10px">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Expression</th>
+                <th>Venue</th>
+                <th class="lv-num">Backtest Geo/mo</th>
+                <th class="lv-num">DSR</th>
+                <th class="lv-num">Live Days</th>
+                <th class="lv-num">Live Return</th>
+                <th>Health</th>
+              </tr>
+            </thead>
+            <tbody id="lvShadowBody">
+              <tr><td colspan="7" class="lv-dim">Loading&hellip;</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="lv-note" id="lvShadowNote">Shadow candidates only advance to forward paper tracking after clearing AST safety, causality future-shock, Purged CV, net-of-fee, and DSR &ge; 0.80 gates.</div>
+      </section>
+
+      <section class="card span12">
+        <h2>This computer <span class="meta" id="lvHostMeta"></span></h2>
+        <div class="lv-kpis" id="lvHostKpis"></div>
+      </section>
+    </div>
+  </div>
+
+  <!-- TAB 1: DEMO (formerly Overview; illustrative and simulated figures) -->
+  <div id="tab-overview" class="tab-pane">
+    <div class="lv-demo-banner">Demo tab: most figures here are simulated, illustrative or placeholders (for example the
+      order book, market-maker fills and multi-year projections). They are not live results. Real paper results are on
+      the Live tab.</div>
     <div class="hero-status">
       <div>
         <div style="font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);font-weight:600">Platform Status</div>
@@ -1142,6 +1252,71 @@ const indexHTML = `<!doctype html>
           </table>
         </div>
       </section>
+
+      <!-- PREREG36 S36_qd_carry_blend Portfolio & Ping Execution Card -->
+      <section class="card span12">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+          <div>
+            <h2 style="margin:0">PREREG36 Forward Portfolio: S36_qd_carry_blend (70% Safe-QD + DTB3 + 30% C1 Carry)</h2>
+            <div class="meta" style="margin-top:2px" id="s36PingHint">Probing venue RTT execution plan...</div>
+          </div>
+          <div class="pills">
+            <span class="pill ok" id="s36BlendSpotPill">Spot Equity: 1.0000</span>
+            <span class="pill info" id="s36Dtb3Pill">DTB3: -</span>
+            <a href="/api/paper/trend-blend" target="_blank" class="btn btn-secondary" style="font-size:11px;padding:4px 10px;text-decoration:none">Trend-Blend JSON</a>
+          </div>
+        </div>
+        <div class="stats" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr));margin-bottom:12px">
+          <div class="stat"><div class="k">Target BTC (Spot)</div><div class="v" id="s36BtcPct">0.0%</div><div class="s" id="s36BtcSub">Max 35% of NAV</div></div>
+          <div class="stat"><div class="k">Target ETH (Spot)</div><div class="v" id="s36EthPct">0.0%</div><div class="s" id="s36EthSub">Max 35% of NAV</div></div>
+          <div class="stat"><div class="k">Idle Trend T-Bills</div><div class="v" id="s36CashPct">70.0%</div><div class="s">Earning DTB3 when flat</div></div>
+          <div class="stat"><div class="k">Always-On C1 Carry</div><div class="v" id="s36CarryPct">30.0%</div><div class="s" id="s36RebalDelta">Rebalance delta: 0.0%</div></div>
+          <div class="stat"><div class="k">Expected DD (E[DD] / Ulcer)</div><div class="v" id="s36ExpectedDD">0.00%</div><div class="s" id="s36TailDD">CDaR95: 0.00% &bull; Max UW: 0d</div></div>
+        </div>
+        <div style="overflow-x:auto;margin-bottom:12px">
+          <table class="table">
+            <thead>
+              <tr><th>Composite Portfolio</th><th>Equity (After-Tax)</th><th>Max DD</th><th>Mean DD</th><th>Ulcer</th><th>CDaR95</th><th>Sharpe</th><th>BTC / ETH / Cash / Carry</th></tr>
+            </thead>
+            <tbody id="q42BlendBody" class="mono">
+              <tr><td colspan="8" class="empty" style="text-align:center;padding:10px">Loading PREREG36/42 blend portfolios...</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div style="overflow-x:auto;margin-bottom:14px">
+          <table class="table">
+            <thead>
+              <tr><th>Variant</th><th>Equity</th><th>Max DD</th><th>Sharpe</th><th>Pos</th><th>Months (Beat)</th></tr>
+            </thead>
+            <tbody id="s36ScorecardBody" class="mono">
+              <tr><td colspan="6" class="empty" style="text-align:center;padding:12px">Loading PREREG6/35/36/42 forward scorecard...</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div style="border-top:1px solid var(--line);padding-top:12px">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+            <div>
+              <strong style="font-size:13px">Charles Schwab v1 ETF Proxy Rebalance Preview (IBIT / ETHA / SGOV)</strong>
+              <span class="pill info" id="schwabStatusPill" style="margin-left:8px">Preview Ready</span>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <select id="schwabPortfolioSelect" onchange="refreshSchwabPlan()" class="btn" style="background:var(--panel2);border:1px solid var(--line);color:var(--text);padding:4px 8px;font-size:12px">
+                <option value="q57_full_fund">Q57 Full Multi-Asset Fund (Crypto HRP + Macro/Equities ETFs + SGOV)</option>
+                <option value="q57_hrp_hurst">Q57 Crypto HRP + Conformal 60/40</option>
+                <option value="q56_quantum_fast">Q56 Quantum Fast 60/40</option>
+                <option value="q42_dualspeed">Q42 Dual-Speed 60/40 (Min Tail/Bear)</option>
+                <option value="q42_balanced">Q42 Balanced 50/50 (Min Mean DD)</option>
+                <option value="q44_bh_harvester">Q44 BH Vol-Harvester + 1x..2.5x QD (+49.4%/yr Spot)</option>
+                <option value="q44_barbell">Q44 1x BH + 2.5x Dual-Speed Barbell (+47.8%/yr Spot)</option>
+                <option value="s36_spot">S36 70/30 Spot (+41.4%/yr)</option>
+              </select>
+              <label style="font-size:12px;color:var(--muted)">NAV $: <input id="schwabNavInput" type="number" value="1000" min="50" step="100" onchange="refreshSchwabPlan()" style="width:80px;background:var(--panel2);border:1px solid var(--line);color:var(--text);padding:3px 6px;border-radius:4px"></label>
+              <button class="btn btn-secondary" style="font-size:11px;padding:4px 10px" onclick="refreshSchwabPlan()">Preview Rebalance</button>
+            </div>
+          </div>
+          <div id="schwabPlanSummary" class="meta">Loading Schwab ETF allocation targets...</div>
+        </div>
+      </section>
     </div>
   </div>
 
@@ -1724,7 +1899,7 @@ const indexHTML = `<!doctype html>
 (function(){
   "use strict";
   var $ = function(id){ return document.getElementById(id); };
-  var state = { mode: "standard", models: [], experiments: [], searches: [], datasets: [] };
+  var state = { mode: "simple", models: [], experiments: [], searches: [], datasets: [] };
 
   function num(v, d){ return (v === null || v === undefined || isNaN(v)) ? "-" : Number(v).toFixed(d !== undefined ? d : 2); }
   function esc(s){ return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
@@ -1748,6 +1923,230 @@ const indexHTML = `<!doctype html>
       if (btn.getAttribute("data-tab") === "tab-tax") loadTaxTab();
     });
   });
+
+
+  // ---------- Live tab: real numbers only ----------
+  function lvEsc(v){ return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){
+    return {"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]; }); }
+  function lvPct(x, d){
+    if (x == null || isNaN(x)) return "&ndash;";
+    var dp = d == null ? 2 : d, v = (x*100).toFixed(dp);
+    if (Number(v) === 0) return (0).toFixed(dp) + "%";
+    return (x > 0 ? "+" : "") + v + "%";
+  }
+  // Plain-language names for the paper ledgers (prefix match; unknown names show only their code).
+  var LV_NAMES = [["BH", "Buy and hold BTC + ETH"], ["Q42_r3_fastexit", "Blend A piece: fast-exit trend"],
+    ["Q42_safe_qd", "Blend A piece: coherence trend"], ["Q44_bh_vol", "Volatility-balanced buy and hold"],
+    ["Q44_dualspeed", "Dual-speed trend, leverage 1-2.5x"], ["Q44_qd_vol", "Coherence trend, leverage 1-2.5x"],
+    ["QB_", "Quantum-inspired tunnel trend"], ["QD_", "Quantum-inspired coherence trend"],
+    ["R1_", "50-day trend, BTC + ETH, 1x"], ["R3_", "50-day trend, exits on 20-day, 2x"], ["S36_safe_qd_fut", "Coherence trend on futures"],
+    ["S36_safe_qd_spot", "Coherence trend on spot"], ["T1_", "50-day trend, BTC spot, 1x"], ["T2_", "50-day trend, BTC futures, 2x"],
+    ["P1_", "50-day trend, BTC + ETH, 2x"], ["D2_", "Buy pullbacks above the 200-day"], ["E4_", "50-day trend on 6-hour bars, 2x"], ["PAPER50", "$50 ledger at 0.2x"]];
+  function lvLabel(name){
+    for (var i = 0; i < LV_NAMES.length; i++) if (name === LV_NAMES[i][0] || name.indexOf(LV_NAMES[i][0]) === 0) return LV_NAMES[i][1];
+    return "";
+  }
+  function lvCls(x){ return x > 0 ? "lv-pos" : (x < 0 ? "lv-neg" : "lv-dim"); }
+  function lvStat(k, v, sub, cls){
+    return "<div class='stat'><div class='k'>" + lvEsc(k) + "</div><div class='v " + (cls || "") + "'>" + v +
+      "</div>" + (sub ? "<div class='s'>" + sub + "</div>" : "") + "</div>";
+  }
+  function lvAge(sec){
+    if (sec == null || isNaN(sec)) return "unknown";
+    if (sec < 90) return Math.round(sec) + " s ago";
+    if (sec < 5400) return Math.round(sec/60) + " min ago";
+    if (sec < 172800) return Math.round(sec/3600) + " h ago";
+    return Math.round(sec/86400) + " days ago";
+  }
+  function lvGet(url){
+    return fetch(url, {credentials: "same-origin"}).then(function(r){
+      if (!r.ok) throw new Error(url + " " + r.status); return r.json(); });
+  }
+  function lvRenderTrend(j){
+    if (!j || j.status !== "ok") {
+      $("lvHeadline").textContent = "No paper ledger yet";
+      $("lvSub").textContent = "The engine has not written trend_state.json yet.";
+      return;
+    }
+    var today = new Date(); var last = new Date(j.last_date + "T00:00:00Z");
+    var lagDays = Math.floor((today - last) / 86400000);
+    var fresh = $("lvFresh");
+    fresh.textContent = "Last close " + j.last_date;
+    fresh.className = "pill " + (lagDays <= 2 ? "ok" : "warn");
+
+    var blends = (j.q42_expected_dd_blends || []);
+    var a = null;
+    blends.forEach(function(b){ if (b.name === "Q42_dualspeed_60_40_carry_spot") a = b; });
+    if (!a && blends.length) a = blends[0];
+    if (a) {
+      var invested = (a.target_btc_port_pct || 0) + (a.target_eth_port_pct || 0);
+      $("lvHeadline").textContent = invested > 0 ?
+        "Trend is ON: " + invested.toFixed(0) + "% in BTC/ETH" :
+        "Trend is OFF: no BTC/ETH held, trend money in T-bills";
+      $("lvSub").textContent = "Paper money only. No real orders are sent. Updated after each daily close (UTC).";
+      $("lvBlendMeta").textContent = a.name.replace(/_/g, " ") + " \u00b7 " + a.days + " days";
+      $("lvBlendKpis").innerHTML =
+        lvStat("Return so far", lvPct(a.equity - 1), "after tax est. " + lvPct((a.after_tax_equity || a.equity) - 1), lvCls(a.equity - 1)) +
+        lvStat("Worst drop", lvPct(-(a.max_dd || 0)), "taper starts at -6%", (a.max_dd || 0) > 0.06 ? "lv-neg" : "") +
+        lvStat("BTC", (a.target_btc_port_pct || 0).toFixed(0) + "%", "of the portfolio") +
+        lvStat("ETH", (a.target_eth_port_pct || 0).toFixed(0) + "%", "of the portfolio") +
+        lvStat("T-bill rate", (a.latest_dtb3_pct != null ? a.latest_dtb3_pct.toFixed(2) + "%" : "&ndash;"), "earned on idle cash") +
+        lvStat("Next rebalance", ((a.rebalance_delta_pct || 0) === 0 ? "None" : (a.rebalance_delta_pct > 0 ? "+" : "") + a.rebalance_delta_pct.toFixed(1) + " pts"), "change vs yesterday");
+      var segs = [["BTC", a.target_btc_port_pct || 0, "var(--warn)"], ["ETH", a.target_eth_port_pct || 0, "var(--info)"],
+                  ["T-bills (idle trend cash)", a.idle_trend_cash_pct || 0, "#5b6b7f"], ["Carry sleeve", a.carry_sleeve_pct || 0, "var(--accent)"]];
+      $("lvAlloc").innerHTML = segs.map(function(sg){ return sg[1] > 0 ? "<span title='" + lvEsc(sg[0]) + " " + sg[1].toFixed(0) +
+        "%' style='width:" + sg[1] + "%;background:" + sg[2] + "'></span>" : ""; }).join("");
+      $("lvAllocLegend").innerHTML = segs.map(function(sg){ return "<span><i style='background:" + sg[2] + "'></i>" +
+        lvEsc(sg[0]) + " " + sg[1].toFixed(0) + "%</span>"; }).join("");
+    }
+
+    var rows = (j.scorecard || []).slice().sort(function(x, y){
+      if (x.name === "BH") return -1; if (y.name === "BH") return 1; return (y.equity || 0) - (x.equity || 0); });
+    $("lvLedgerMeta").textContent = rows.length + " ledgers";
+    $("lvLedgers").innerHTML = rows.map(function(r){
+      var ret = (r.equity || 1) - 1;
+      var pos = r.current_pos || 0;
+      var status = r.killed ? "<span class='pill bad'>stopped</span>" :
+        (pos !== 0 ? "<span class='pill ok'>in market</span>" : "<span class='pill'>flat</span>");
+      var label = lvLabel(r.name);
+      return "<tr" + (r.name === "BH" ? " style='background:var(--panel2)'" : "") + "><td>" +
+        (label ? "<div>" + lvEsc(label) + (r.name === "BH" ? " <span class='lv-dim'>(benchmark)</span>" : "") + "</div>" : "") +
+        "<div class='lv-dim' style='font-size:11px;font-family:ui-monospace,monospace'>" + lvEsc(r.name) + "</div></td>" +
+        "<td class='lv-num " + lvCls(ret) + "'>" + lvPct(ret) + "</td>" +
+        "<td class='lv-num'>" + lvPct(-(r.max_dd || 0)) + "</td>" +
+        "<td class='lv-num'>" + (pos === 0 ? "<span class='lv-dim'>flat</span>" : (pos > 0 ? "long " : "short ") + Math.abs(pos).toFixed(2) + "x") + "</td>" +
+        "<td>" + status + "</td></tr>";
+    }).join("") || "<tr><td colspan='5' class='lv-dim'>No ledgers yet.</td></tr>";
+  }
+  function lvRenderRecorder(j){
+    var t = j && j.ticks;
+    if (!t) {
+      $("lvRecMeta").textContent = "not on this machine";
+      $("lvVenues").innerHTML = "";
+      $("lvRecKpis").innerHTML = "";
+      $("lvRecNote").textContent = "No ticks_status.json in " + ((j && j.dir) || "the collect folder") + ".";
+      return;
+    }
+    var age = t.age_seconds;
+    $("lvRecMeta").textContent = "updated " + lvAge(age);
+    var conn = t.connected || {};
+    $("lvVenues").innerHTML = Object.keys(conn).sort().map(function(v){
+      return "<span class='pill " + (conn[v] ? "ok" : "bad") + "'>" + lvEsc(v) + (conn[v] ? " connected" : " down") + "</span>"; }).join("");
+    function sum(o){ var n = 0; Object.keys(o || {}).forEach(function(k){ n += Number(o[k]) || 0; }); return n; }
+    var gaps = sum(t.trade_id_gaps), rec = sum(t.reconnects);
+    $("lvRecKpis").innerHTML =
+      lvStat("Trades", sum(t.trades).toLocaleString(), "since the recorder started") +
+      lvStat("Book rows", sum(t.book_rows).toLocaleString(), "one per stream per second") +
+      lvStat("Missed trades", gaps.toLocaleString(), gaps > 0 ? (100*gaps/(gaps + sum(t.trades))).toFixed(1) +
+        "% of all trades (outages, reconnects)" : "none", gaps > 0 ? "lv-neg" : "lv-pos") +
+      lvStat("Reconnects", rec.toLocaleString(), "exchange dropped the link");
+    var notes = [];
+    if (age > 180) notes.push("Status is " + lvAge(age) + ": the recorder may be stopped.");
+    if (t.writing_paused) notes.push("Writing is paused (low disk space).");
+    var errs = t.last_error || {};
+    // Only venues that are down right now; old errors from links that have since reconnected are history.
+    Object.keys(errs).forEach(function(v){ if (errs[v] && !conn[v]) notes.push(v + " is down: " + errs[v]); });
+    $("lvRecNote").textContent = notes.join(" ") || "All exchange streams are connected now.";
+  }
+  function lvRenderHost(j){
+    var h = (j && j.host) || {};
+    $("lvHostMeta").textContent = (h.hostname || "") + (h.model ? " \u00b7 " + h.model : "");
+    var memUsed = h.mem_total_bytes ? 1 - (h.mem_available_bytes / h.mem_total_bytes) : null;
+    var d = (h.disks || [])[0];
+    var th = h.throttle || {};
+    var thTxt = !th.available ? "n/a" : (th.active_throttled || th.active_freq_capped || th.active_under_voltage ? "now" :
+      (th.historical_throttled || th.historical_under_voltage ? "earlier" : "none"));
+    $("lvHostKpis").innerHTML =
+      lvStat("CPU busy", h.cpu_busy != null ? (h.cpu_busy*100).toFixed(1) + "%" : "&ndash;", "load " + (h.load1 != null ? h.load1.toFixed(2) : "&ndash;")) +
+      lvStat("Temperature", h.temp_c != null ? h.temp_c.toFixed(1) + " &deg;C" : "&ndash;", "slows itself at 80 &deg;C", h.temp_c > 75 ? "lv-neg" : "") +
+      lvStat("Throttling", thTxt, "power or heat limits", thTxt === "now" ? "lv-neg" : "") +
+      lvStat("Memory used", memUsed != null ? (memUsed*100).toFixed(0) + "%" : "&ndash;", h.mem_total_bytes ? (h.mem_total_bytes/1073741824).toFixed(1) + " GB total" : "") +
+      lvStat("Disk used", d ? d.used_percent.toFixed(0) + "%" : "&ndash;", d ? (d.free_bytes/1073741824).toFixed(0) + " GB free" : "") +
+      lvStat("Up for", h.uptime_seconds != null ? lvAge(h.uptime_seconds).replace(" ago", "") : "&ndash;", "since last boot");
+  }
+  function lvRenderShadow(sq, ad){
+    var st = (sq && sq.state) || null;
+    var cands = (sq && Array.isArray(sq.shadow_candidates)) ? sq.shadow_candidates : [];
+    var sp = (sq && sq.shadow_paper) || null;
+    var spList = (sp && Array.isArray(sp.candidates)) ? sp.candidates : [];
+    var loop = (ad && ad.self_improving_loop) || null;
+
+    var lastRunTxt = "none yet";
+    if (st && st.last_run_utc) {
+      var lr = Date.parse(st.last_run_utc);
+      lastRunTxt = !isNaN(lr) ? lvAge((Date.now() - lr) / 1000) : String(st.last_run_utc).slice(0, 19);
+    }
+    $("lvShadowMeta").textContent = st ? ("last run " + lastRunTxt + " \u00b7 queue " + cands.length) : "not yet initialized on this host";
+
+    var decayVal = "&ndash;";
+    var decaySub = "alpha-decay monitor unavailable";
+    var decayCls = "";
+    if (loop && Array.isArray(loop.sleeves) && loop.sleeves.length) {
+      var minMult = 1.0;
+      var statusList = [];
+      loop.sleeves.forEach(function(sl){
+        if (sl.throttle_mult != null && sl.throttle_mult < minMult) minMult = sl.throttle_mult;
+        if (sl.name && sl.status) statusList.push(sl.name + ":" + sl.status);
+      });
+      decayVal = minMult.toFixed(2) + "x";
+      decaySub = "T-bill share " + ((loop.tbill_safe_share || 0) * 100).toFixed(0) + "% \u00b7 " + (statusList.slice(0, 2).join(", ") || "active");
+      decayCls = minMult < 0.99 ? "lv-neg" : "lv-pos";
+    }
+
+    $("lvShadowKpis").innerHTML =
+      lvStat("Charged trials", st && st.n_trials != null ? String(st.n_trials) : "&ndash;", "cumulative anti-overfit budget") +
+      lvStat("Discovery runs", st && st.runs != null ? String(st.runs) : "&ndash;", (st && st.rejected != null ? st.rejected + " rejected" : "awaiting first run")) +
+      lvStat("Shadow queue", String(cands.length), cands.length > 0 ? "active paper overlays" : "quarantined until Gate 4 pass", cands.length > 0 ? "lv-pos" : "") +
+      lvStat("Decay throttle", decayVal, decaySub, decayCls) +
+      lvStat("Last run", lastRunTxt, st && st.last_run_utc ? String(st.last_run_utc).slice(0, 19).replace("T", " ") + " UTC" : "run auto_discover or timer");
+
+    if (!cands.length) {
+      $("lvShadowBody").innerHTML = "<tr><td colspan='7' class='lv-dim'>No candidates promoted yet \u2014 Gate 4 (DSR &ge; 0.80 &amp; net-of-fee hurdle) active.</td></tr>";
+      return;
+    }
+
+    var paperByKey = {};
+    spList.forEach(function(item){
+      var key = String(item.expr || "") + "|" + String(item.venue || "");
+      paperByKey[key] = item;
+    });
+
+    $("lvShadowBody").innerHTML = cands.map(function(c){
+      var venue = String(c.venue || "futures");
+      var m = (venue === "spot" && c.spot_metrics) ? c.spot_metrics : (c.base_metrics || c.spot_metrics || {});
+      var key = String(c.expr || "") + "|" + venue;
+      var p = paperByKey[key] || paperByKey[String(c.expr || "") + "|"] || null;
+      var geoMo = m.geo_monthly_pct != null ? Number(m.geo_monthly_pct).toFixed(2) + "%/mo" : "&ndash;";
+      var dsr = m.deflated_sharpe != null ? Number(m.deflated_sharpe).toFixed(3) : "&ndash;";
+      var liveDays = p && p.live_days != null ? String(p.live_days) + "d" : "0d";
+      var liveRet = p && p.live_return_pct != null ? ((Number(p.live_return_pct) >= 0 ? "+" : "") + Number(p.live_return_pct).toFixed(2) + "%") : "&ndash;";
+      var liveCls = p && p.live_return_pct != null ? lvCls(Number(p.live_return_pct)) : "lv-dim";
+      var health = p && p.health ? String(p.health) : "WARMUP";
+      var hCls = health === "HEALTHY" ? "ok" : (health === "KILLED" ? "bad" : (health === "DECAYING" ? "warn" : "info"));
+      return "<tr><td style='font-family:ui-monospace,monospace;font-size:11px;max-width:340px;word-break:break-word'>" + lvEsc(c.expr || "") + "</td>" +
+        "<td>" + lvEsc(venue + (c.role ? " / " + c.role : "")) + "</td>" +
+        "<td class='lv-num'>" + geoMo + "</td>" +
+        "<td class='lv-num'>" + dsr + "</td>" +
+        "<td class='lv-num'>" + liveDays + "</td>" +
+        "<td class='lv-num " + liveCls + "'>" + liveRet + "</td>" +
+        "<td><span class='pill " + hCls + "'>" + lvEsc(health) + "</span></td></tr>";
+    }).join("");
+  }
+  function lvLoad(){
+    lvGet("/api/paper/trend-blend").then(lvRenderTrend).catch(function(e){
+      $("lvHeadline").textContent = "Could not load the paper ledger"; $("lvSub").textContent = e.message; });
+    lvGet("/api/recorder").then(lvRenderRecorder).catch(function(){ lvRenderRecorder(null); });
+    lvGet("/api/status").then(lvRenderHost).catch(function(){});
+    Promise.all([
+      lvGet("/api/paper/shadow-queue").catch(function(){ return null; }),
+      lvGet("/api/paper/alpha-decay").catch(function(){ return null; })
+    ]).then(function(res){ lvRenderShadow(res[0], res[1]); });
+  }
+  if ($("tab-live")) {
+    $("lvRefresh").addEventListener("click", lvLoad);
+    lvLoad();
+    setInterval(function(){ if ($("tab-live").classList.contains("active") && !document.hidden) lvLoad(); }, 30000);
+  }
 
   if ($("btnSwitchPaperTab")) {
     $("btnSwitchPaperTab").addEventListener("click", function(){
@@ -1803,7 +2202,7 @@ const indexHTML = `<!doctype html>
   }
 
   $("btnToggleMode").addEventListener("click", function(){
-    var next = (state.mode === "standard") ? "advanced" : "standard";
+    var next = (state.mode === "advanced") ? "simple" : "advanced";
     setMode(next);
     fetch("/api/mode", {
       method: "POST",
@@ -2465,7 +2864,7 @@ const indexHTML = `<!doctype html>
           }).join("");
         }
 
-        // Refresh 2-Week Dry Run status bar
+        // Refresh 2-Week Dry Run status bar & PREREG36 trend blend
         fetch("/api/paper/dryrun")
           .then(function(r){ return r.json(); })
           .then(function(res){
@@ -2475,7 +2874,90 @@ const indexHTML = `<!doctype html>
             }
             refreshNewsFeed();
           }).catch(function(){});
+
+        fetch("/api/paper/trend-blend")
+          .then(function(r){ return r.json(); })
+          .then(function(tb){ updateTrendBlendUI(tb); })
+          .catch(function(){});
+
+        refreshSchwabPlan();
       }).catch(function(){});
+  }
+
+  function refreshSchwabPlan() {
+    var sel = $("schwabPortfolioSelect") ? $("schwabPortfolioSelect").value : "q42_dualspeed";
+    var nav = $("schwabNavInput") ? $("schwabNavInput").value : "1000";
+    fetch("/api/paper/schwab-plan?portfolio=" + encodeURIComponent(sel) + "&nav=" + encodeURIComponent(nav))
+      .then(function(r){ return r.json(); })
+      .then(function(res){
+        if (!res || res.status !== "ok" || !res.schwab) return;
+        var sw = res.schwab;
+        if ($("schwabStatusPill")) {
+          $("schwabStatusPill").textContent = sw.schwab_connected ? ("Connected " + (sw.account_hash||"")) : "Offline Target Mode";
+          $("schwabStatusPill").className = "pill " + (sw.schwab_connected ? "ok" : "info");
+        }
+        if ($("schwabPlanSummary")) {
+          var allocs = (sw.allocations || []).map(function(a){
+            return esc(a.symbol) + ": $" + num(a.target_usd, 2) + " (" + num(a.target_pct, 1) + "%, held " + (a.current_shares||0) + " sh)";
+          }).join(" | ");
+          var orders = (sw.orders || []).map(function(o){
+            return esc(o.side) + " " + o.quantity_shares + " " + esc(o.symbol) + " @ $" + num(o.limit_price, 2);
+          }).join(", ");
+          var msg = "<strong>" + esc(sw.portfolio) + "</strong> (NAV $" + num(sw.nav_usd, 0) + "): " + allocs +
+            " | C1 Carry: $" + num(sw.carry_sleeve_usd, 2) + " (" + num(sw.carry_sleeve_pct, 0) + "%)";
+          if (orders) msg += "<br>Preview Limit Orders: <span class='mono' style='color:var(--accent)'>" + orders + "</span>";
+          else if (!sw.schwab_connected) msg += "<br><span style='color:var(--muted)'>Set SCHWAB_APP_KEY, SCHWAB_APP_SECRET & SCHWAB_REFRESH_TOKEN (or run <code>piquant schwab --auth-url</code>) for live quotes & share counts.</span>";
+          if (sw.error) msg += "<br><span style='color:var(--warn)'>Schwab note: " + esc(sw.error) + "</span>";
+          $("schwabPlanSummary").innerHTML = msg;
+        }
+      }).catch(function(){});
+  }
+
+  function updateTrendBlendUI(tb) {
+    if (!tb || tb.status !== "ok") return;
+    var spot = (tb.s36_qd_carry_blend || []).find(function(b){ return b.name === "S36_qd_carry_blend_spot"; }) || (tb.s36_qd_carry_blend || [])[0];
+    if (spot) {
+      if ($("s36BlendSpotPill")) $("s36BlendSpotPill").textContent = "Spot Equity: " + num(spot.equity, 4) + " (" + (spot.days||0) + "d)";
+      if ($("s36Dtb3Pill")) $("s36Dtb3Pill").textContent = "DTB3: " + num(spot.latest_dtb3_pct, 2) + "%";
+      if ($("s36BtcPct")) $("s36BtcPct").textContent = num(spot.target_btc_port_pct, 2) + "%";
+      if ($("s36EthPct")) $("s36EthPct").textContent = num(spot.target_eth_port_pct, 2) + "%";
+      if ($("s36CashPct")) $("s36CashPct").textContent = num(spot.idle_trend_cash_pct, 2) + "%";
+      if ($("s36CarryPct")) $("s36CarryPct").textContent = num(spot.carry_sleeve_pct, 1) + "%";
+      if ($("s36RebalDelta")) $("s36RebalDelta").textContent = "Rebalance delta: " + num(spot.rebalance_delta_pct, 2) + "% (" + (spot.last_date || "-") + ")";
+      if ($("s36ExpectedDD")) $("s36ExpectedDD").textContent = num((spot.mean_dd||0)*100, 2) + "% / " + num((spot.ulcer_index||0)*100, 2) + "%";
+      if ($("s36TailDD")) $("s36TailDD").textContent = "CDaR95: " + num((spot.cdar_95||0)*100, 2) + "% \u2022 Max UW: " + (spot.max_underwater_days||0) + "d";
+      if ($("s36PingHint") && spot.execution_hint) $("s36PingHint").textContent = spot.execution_hint;
+    }
+    var fullFundRows = "";
+    if (tb.q57_full_fund && tb.q57_full_fund.macro_stats) {
+      var ff = tb.q57_full_fund, ms = ff.macro_stats;
+      var activeMacro = (ff.macro_targets || []).filter(function(t){ return t.target_pct > 0; }).map(function(t){ return esc(t.symbol) + " " + num(t.target_pct, 1) + "%"; }).join(", ");
+      var macroLabel = (activeMacro ? (activeMacro + " / ") : "") + "SGOV " + num(ff.idle_sgov_pct, 1) + "%";
+      fullFundRows = "<tr style='color:var(--accent);font-weight:700'><td>" + esc(ff.name) + " (" + num(ff.macro_sleeve_weight_pct,0) + "% Macro / " + num(ff.crypto_sleeve_weight_pct,0) + "% Crypto)</td><td>" +
+        num(ms.equity, 4) + " <span style='color:var(--muted);font-size:11px'>(Macro CAGR " + num(ms.cagr_pct, 1) + "%)</span></td><td>" +
+        num(ms.max_dd_pct, 2) + "%</td><td>" + num(ms.mean_dd_pct, 2) + "%</td><td>" + num(ms.ulcer_index_pct, 2) + "%</td><td>-</td><td>" +
+        num(ms.sharpe, 2) + "</td><td>" + macroLabel + "</td></tr>";
+    }
+    var allBlends = [].concat(tb.q57_hrp_hurst_blends || [], tb.q56_quantum_fast_blends || [], tb.q51_volparity_blends || [], tb.s36_qd_carry_blend || [], tb.q42_expected_dd_blends || [], tb.q44_vol_harvester_blends || []);
+    if ($("q42BlendBody") && (allBlends.length || fullFundRows)) {
+      $("q42BlendBody").innerHTML = fullFundRows + allBlends.map(function(b){
+        var isHi = b.name && (b.name.indexOf("Q57_") === 0 || b.name.indexOf("Q56_") === 0 || b.name.indexOf("Q51_") === 0 || b.name.indexOf("Q42_") === 0 || b.name.indexOf("Q44_") === 0);
+        var st = isHi ? " style='color:var(--accent);font-weight:700'" : "";
+        var solStr = (b.target_sol_port_pct && b.target_sol_port_pct > 0) ? (" / SOL " + num(b.target_sol_port_pct, 1) + "%") : "";
+        var alloc = num(b.target_btc_port_pct, 1) + "% / " + num(b.target_eth_port_pct, 1) + "%" + solStr + " / " + num(b.idle_trend_cash_pct, 1) + "% / " + num(b.carry_sleeve_pct, 0) + "%";
+        return "<tr" + st + "><td>" + esc(b.name) + "</td><td>" + num(b.equity, 4) + " <span style='color:var(--muted);font-size:11px'>(" + num(b.after_tax_equity||b.equity, 4) + ")</span></td><td>" +
+          num((b.max_dd||0)*100, 2) + "%</td><td>" + num((b.mean_dd||0)*100, 2) + "%</td><td>" +
+          num((b.ulcer_index||0)*100, 2) + "%</td><td>" + num((b.cdar_95||0)*100, 2) + "%</td><td>" +
+          num(b.sharpe, 2) + "</td><td>" + alloc + "</td></tr>";
+      }).join("");
+    }
+    if (tb.scorecard && $("s36ScorecardBody")) {
+      $("s36ScorecardBody").innerHTML = tb.scorecard.map(function(s){
+        var highlight = (s.name === "Q57_hrp_hurst_conformal_spot_1x" || s.name === "Q56_quantum_fast_spot_1x" || s.name === "Q51_btc_eth_sol_volparity_spot" || s.name === "Q42_safe_qd_spot_1x" || s.name === "Q42_r3_fastexit_qd_spot_1x" || s.name === "S36_safe_qd_spot_1x" || s.name === "QD_btc_eth_coherence_2x") ? " style='color:var(--accent);font-weight:700'" : "";
+        return "<tr" + highlight + "><td>" + esc(s.name) + "</td><td>" + num(s.equity, 4) + "</td><td>" + num((s.max_dd||0)*100, 2) + "%</td><td>" +
+          num(s.sharpe, 2) + "</td><td>" + num(s.current_pos, 2) + "x</td><td>" + (s.beats||0) + "/" + (s.months||0) + "</td></tr>";
+      }).join("");
+    }
   }
 
   // News Intelligence Oracle UI & Ingestion Simulator
@@ -3281,7 +3763,9 @@ const indexHTML = `<!doctype html>
         logsLoaded = true;
         var box = $("logViewer");
         if (data.lines && data.lines.length) {
-          box.textContent = data.lines.join("\n");
+          box.textContent = data.lines.map(function(l){
+            return typeof l === "string" ? l : (l && l.text != null ? l.text : String(l));
+          }).join("\n");
           box.scrollTop = box.scrollHeight;
         } else {
           box.textContent = "No log lines match query.";

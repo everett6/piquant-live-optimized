@@ -2,6 +2,7 @@ package alpha
 
 import (
 	"math"
+	"sort"
 	"time"
 )
 
@@ -149,7 +150,16 @@ type MomentumTracker struct {
 	History     []SnapshotPoint
 	Kalman      *KalmanTrendFilter
 	MaxCapacity int
+
+	coarse  []SnapshotPoint // one point per coarseStep, for lookbacks older than History
+	range15 RangeWindow
 }
+
+// A day of lookback and a margin: 25 h of 10 s points.
+const (
+	coarseStep     = 10 * time.Second
+	coarseCapacity = 25 * 360
+)
 
 // NewMomentumTracker creates a multi-timeframe momentum tracker.
 func NewMomentumTracker(maxCapacity int) *MomentumTracker {
@@ -179,6 +189,13 @@ func (mt *MomentumTracker) Update(rawPrice float64, now time.Time) MultiHorizonM
 		if len(mt.History) > mt.MaxCapacity {
 			mt.History = mt.History[len(mt.History)-mt.MaxCapacity:]
 		}
+		mt.range15.Push(now, filteredPrice)
+		if n := len(mt.coarse); n == 0 || now.Sub(mt.coarse[n-1].Time) >= coarseStep {
+			mt.coarse = append(mt.coarse, SnapshotPoint{Time: now, Price: filteredPrice})
+			if len(mt.coarse) > coarseCapacity {
+				mt.coarse = mt.coarse[len(mt.coarse)-coarseCapacity:]
+			}
+		}
 	}
 
 	// 2. Multi-horizon lookbacks
@@ -189,36 +206,30 @@ func (mt *MomentumTracker) Update(rawPrice float64, now time.Time) MultiHorizonM
 	t1d := now.Add(-24 * time.Hour)
 
 	var p30s, p5m, p15m, p1h, p1d float64
-	high15m := filteredPrice
-	low15m := filteredPrice
-
-	for i := len(mt.History) - 1; i >= 0; i-- {
-		pt := mt.History[i]
-		if !pt.Time.Before(t15m) {
-			if pt.Price > high15m {
-				high15m = pt.Price
-			}
-			if pt.Price < low15m {
-				low15m = pt.Price
-			}
+	// History is strictly time-ordered (a point is only appended when now is at
+	// least 250ms past the last one), so each lookback price is the latest
+	// point at or before the cutoff, found by binary search. History reaches
+	// back only a few minutes (MaxCapacity points), so older cutoffs use the
+	// coarse series.
+	search := func(hist []SnapshotPoint, t time.Time) float64 {
+		i := sort.Search(len(hist), func(j int) bool { return hist[j].Time.After(t) })
+		if i == 0 {
+			return 0
 		}
-
-		if p30s == 0 && !pt.Time.After(t30s) {
-			p30s = pt.Price
-		}
-		if p5m == 0 && !pt.Time.After(t5m) {
-			p5m = pt.Price
-		}
-		if p15m == 0 && !pt.Time.After(t15m) {
-			p15m = pt.Price
-		}
-		if p1h == 0 && !pt.Time.After(t1h) {
-			p1h = pt.Price
-		}
-		if p1d == 0 && !pt.Time.After(t1d) {
-			p1d = pt.Price
-		}
+		return hist[i-1].Price
 	}
+	atOrBefore := func(t time.Time) float64 {
+		if p := search(mt.History, t); p > 0 {
+			return p
+		}
+		return search(mt.coarse, t)
+	}
+	p30s = atOrBefore(t30s)
+	p5m = atOrBefore(t5m)
+	p15m = atOrBefore(t15m)
+	p1h = atOrBefore(t1h)
+	p1d = atOrBefore(t1d)
+	high15m, low15m := mt.range15.Range(t15m, filteredPrice)
 
 	var m MultiHorizonMomentum
 	if p30s > 0 {

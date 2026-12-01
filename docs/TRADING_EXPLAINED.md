@@ -292,6 +292,12 @@ A common misconception is: *"If I am 110 ms away from Tokyo, how can I market ma
 
 ## 11. The Economic Tipping Point: When AWS Tokyo Colocation is Worth It
 
+> **Correction (2026-11-29):** the 2.4 bps saving and the breakeven capital below were never measured. Tests on
+> recorded data found nothing for a faster line to capture: the fast strategies lose before or without any
+> latency cost (PREREG8-10, 21, 22, 37), and the daily trend strategy trades at the daily close, where 200 ms
+> does not matter (PREREG41). US accounts trade on Coinbase (AWS us-east), not Tokyo. A VPS is not worth buying
+> unless PREREG17/18 (due on or after 2026-12-09) pass.
+
 ### Cloud Colocation Costs
 Deploying an AWS Graviton instance in Tokyo (`ap-northeast-1`):
 - `t4g.small` (2 vCPU ARM64 Graviton2, 2GB RAM): **~$15.00 / month** ($0.0208/hr).

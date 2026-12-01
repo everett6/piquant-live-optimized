@@ -6,4 +6,4 @@ package system
 const pinningSupported = true
 
 // setAffinity restricts the calling thread to the CPUs in mask.
-func setAffinity(mask *uint64) error { return setAffinityErr(mask) }
+func setAffinity(mask *[16]uint64) error { return setAffinityErr(mask) }

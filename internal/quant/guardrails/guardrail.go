@@ -20,23 +20,24 @@ var (
 	ErrTradingLocked       = errors.New("guardrails: trading is locked by risk administrator")
 	ErrInvalidOrderParams  = errors.New("guardrails: invalid order parameters (NaN, Inf, or <= 0)")
 	ErrInvalidReduceOnly   = errors.New("guardrails: reduce-only order direction or size conflicts with open position")
+	ErrInsufficientNetEdge = errors.New("guardrails: expected alpha edge does not clear fees, spread, slippage, and safety hurdle")
 )
 
 // OrderRequest represents a pre-trade order candidate requiring compliance checks.
 type OrderRequest struct {
-	Symbol      string
-	Side        string // "BUY" or "SELL"
-	Price       float64
-	Quantity    float64
-	IsReduceOnly bool   // True if this order is closing existing inventory
+	Symbol       string
+	Side         string // "BUY" or "SELL"
+	Price        float64
+	Quantity     float64
+	IsReduceOnly bool // True if this order is closing existing inventory
 }
 
 // ExposureConfig holds limits for portfolio exposure and concentration.
 type ExposureConfig struct {
-	MaxGrossUSD        float64 // e.g. $10,000.00
-	MaxNetUSD          float64 // e.g. $5,000.00
+	MaxGrossUSD         float64 // e.g. $10,000.00
+	MaxNetUSD           float64 // e.g. $5,000.00
 	MaxConcentrationPct float64 // e.g. 80.0% (single asset gross / equity)
-	MaxOrderQtyUSD     float64 // e.g. $2,500.00 per single order
+	MaxOrderQtyUSD      float64 // e.g. $2,500.00 per single order
 }
 
 // GuardrailConfig defines all pre-trade parameters.
@@ -54,10 +55,10 @@ type GuardrailConfig struct {
 func DefaultGuardrailConfig() GuardrailConfig {
 	return GuardrailConfig{
 		Exposure: ExposureConfig{
-			MaxGrossUSD:        25000.0,
-			MaxNetUSD:          15000.0,
+			MaxGrossUSD:         25000.0,
+			MaxNetUSD:           15000.0,
 			MaxConcentrationPct: 80.0,
-			MaxOrderQtyUSD:     5000.0,
+			MaxOrderQtyUSD:      5000.0,
 		},
 		MaxDailyDrawdownPct:   2.0,   // -2.0% daily max trailing drawdown kill switch
 		FatFingerMaxDeviation: 0.015, // 1.5% (150 bps) price collar
@@ -75,20 +76,20 @@ type PreTradeGuard struct {
 	cfg GuardrailConfig
 
 	// Kill switch & drawdown tracking
-	peakEquity       float64
-	currentEquity    float64
+	peakEquity        float64
+	currentEquity     float64
 	killSwitchTripped bool
-	killSwitchReason string
-	lastPeakTime     time.Time
-	tradingLocked    bool
+	killSwitchReason  string
+	lastPeakTime      time.Time
+	tradingLocked     bool
 
 	// Token bucket rate limiter
-	tokens           float64
-	lastTokenRefill  time.Time
+	tokens          float64
+	lastTokenRefill time.Time
 
 	// Current portfolio snapshot for exposure checks
-	positions        map[string]float64 // symbol -> signed size
-	markPrices       map[string]float64 // symbol -> mark price
+	positions  map[string]float64 // symbol -> signed size
+	markPrices map[string]float64 // symbol -> mark price
 }
 
 // NewPreTradeGuard creates a thread-safe institutional pre-trade guard.
@@ -146,7 +147,11 @@ func (g *PreTradeGuard) UpdatePortfolioState(equity, peakEquity float64, positio
 	}
 
 	// Update positions copy
-	g.positions = make(map[string]float64, len(positions))
+	if g.positions == nil {
+		g.positions = make(map[string]float64, len(positions))
+	} else {
+		clear(g.positions)
+	}
 	for k, v := range positions {
 		if !math.IsNaN(v) && !math.IsInf(v, 0) {
 			g.positions[k] = v
@@ -154,7 +159,11 @@ func (g *PreTradeGuard) UpdatePortfolioState(equity, peakEquity float64, positio
 	}
 
 	// Update mark prices copy
-	g.markPrices = make(map[string]float64, len(marks))
+	if g.markPrices == nil {
+		g.markPrices = make(map[string]float64, len(marks))
+	} else {
+		clear(g.markPrices)
+	}
 	for k, v := range marks {
 		if !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
 			g.markPrices[k] = v
@@ -394,4 +403,41 @@ func (g *PreTradeGuard) Status() (isTripped bool, reason string, isLocked bool, 
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return g.killSwitchTripped, g.killSwitchReason, g.tradingLocked, g.peakEquity, g.currentEquity, g.tokens
+}
+
+// FeeHurdleSpec describes the transaction cost and safety hurdle an MFT/ML entry must clear.
+type FeeHurdleSpec struct {
+	ExpectedEdgeBps float64
+	RoundTripFeeBps float64
+	SpreadBps       float64
+	SlippageBps     float64
+	SafetyMarginBps float64
+	TaxDragFraction float64 // e.g. 0.333 for US/CA taxable, 0.0 for Roth/IRA
+}
+
+// CheckFeeHurdle rejects new risk-increasing entries whose expected gross edge does not clear
+// round-trip venue fees, bid-ask spread, slippage, and safety margin. Reduce-only exits always pass.
+func CheckFeeHurdle(spec FeeHurdleSpec, isReduceOnly bool) error {
+	if isReduceOnly {
+		return nil
+	}
+	for _, v := range []float64{spec.ExpectedEdgeBps, spec.RoundTripFeeBps, spec.SpreadBps, spec.SlippageBps, spec.SafetyMarginBps, spec.TaxDragFraction} {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("%w: non-finite fee hurdle input", ErrInsufficientNetEdge)
+		}
+	}
+	totalCost := spec.RoundTripFeeBps + spec.SpreadBps + spec.SlippageBps
+	required := totalCost + spec.SafetyMarginBps
+	if spec.ExpectedEdgeBps < required {
+		return fmt.Errorf("%w: expected %.2f bps < required %.2f bps (cost %.2f + safety %.2f)",
+			ErrInsufficientNetEdge, spec.ExpectedEdgeBps, required, totalCost, spec.SafetyMarginBps)
+	}
+	netPreTax := spec.ExpectedEdgeBps - totalCost
+	if spec.TaxDragFraction > 0 && spec.TaxDragFraction < 1 {
+		netAfterTax := netPreTax * (1.0 - spec.TaxDragFraction)
+		if netAfterTax <= 0 {
+			return fmt.Errorf("%w: after-tax net edge %.2f bps <= 0", ErrInsufficientNetEdge, netAfterTax)
+		}
+	}
+	return nil
 }

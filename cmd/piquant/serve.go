@@ -50,7 +50,34 @@ func openStore(dir string) (*secrets.Store, error) {
 		fmt.Fprintln(os.Stderr, "warning:", warning)
 	}
 	if !store.Has(secrets.DashboardToken) {
-		return nil, fmt.Errorf("no dashboard token in %s; run `piquant setup` first", store.Path())
+		envTok := strings.TrimSpace(os.Getenv("PIQUANT_DASHBOARD_TOKEN"))
+		auto := strings.TrimSpace(os.Getenv("PIQUANT_AUTO_SETUP")) == "1"
+		if envTok == "" && !auto {
+			return nil, fmt.Errorf("no dashboard token in %s; run `piquant setup` first", store.Path())
+		}
+		if envTok == "" {
+			tok, terr := secrets.NewToken()
+			if terr != nil {
+				return nil, terr
+			}
+			envTok = tok
+		}
+		if err := store.Set(secrets.DashboardToken, envTok); err != nil {
+			return nil, err
+		}
+		if !store.Has(secrets.PeerToken) {
+			ptok := strings.TrimSpace(os.Getenv("PIQUANT_PEER_TOKEN"))
+			if ptok == "" {
+				ptok, err = secrets.NewToken()
+				if err != nil {
+					return nil, err
+				}
+			}
+			if err := store.Set(secrets.PeerToken, ptok); err != nil {
+				return nil, err
+			}
+		}
+		fmt.Fprintf(os.Stderr, "[SETUP] initialized headless cloud dashboard token in %s (DashboardToken=%.6s...)\n", store.Path(), envTok)
 	}
 	return store, nil
 }
@@ -109,7 +136,10 @@ func runDashboard(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	instance, _ := discovery.InstanceID(secretsDirOf(f.secretsDir))
+	instance, err := discovery.InstanceID(secretsDirOf(f.secretsDir))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: no stable instance id, the dashboard cannot recognise this board across restarts: %v\n", err)
+	}
 	logDir := f.logDir
 	if logDir == "" {
 		logDir = defaultLogDir()
@@ -118,7 +148,7 @@ func runDashboard(ctx context.Context, args []string) error {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "warning:", err)
 	} else {
-		defer logFile.Close()
+		defer closeLog(logFile)
 	}
 
 	var browser *discovery.Browser
@@ -168,13 +198,18 @@ func runAgent(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	instance, _ := discovery.InstanceID(secretsDirOf(f.secretsDir))
+	instance, err := discovery.InstanceID(secretsDirOf(f.secretsDir))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: no stable instance id, the dashboard cannot recognise this board across restarts: %v\n", err)
+	}
 	logDir := f.logDir
 	if logDir == "" {
 		logDir = defaultLogDir()
 	}
-	if lf, err := openLog(logDir, "engine.log"); err == nil {
-		defer lf.Close()
+	if lf, err := openLog(logDir, "engine.log"); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: logging to stderr only: %v\n", err)
+	} else {
+		defer closeLog(lf)
 	}
 
 	var browser *discovery.Browser
@@ -197,7 +232,6 @@ func runAgent(ctx context.Context, args []string) error {
 		dDir = defaultDataDir()
 	}
 	_ = os.MkdirAll(dDir, 0o755)
-	_ = experiment.GenerateStandardDatasets(dDir)
 
 	cfg, err := config.Load("configs/production.yaml")
 	if err != nil {
